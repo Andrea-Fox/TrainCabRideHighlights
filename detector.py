@@ -1,0 +1,278 @@
+# detector.py
+import cv2
+import clip
+import torch
+import numpy as np
+from PIL import Image
+from pathlib import Path
+
+
+# ── Text prompts ──────────────────────────────────────────────────────────
+
+TUNNEL_BRIGHTNESS_PROMPTS = None  # brightness-based, no CLIP needed
+
+BRIDGE_PROMPTS = [
+    'a train crossing a bridge',
+    'a railway viaduct',
+    'a train on a bridge over a river',
+    'railway bridge with open sky on both sides',
+]
+NOT_BRIDGE_PROMPTS = [
+    'train in a tunnel',
+    'train at a station',
+    'train in countryside',
+    'train in a forest',
+]
+
+MAP_PROMPTS = [
+    'a map showing a train route',
+    'a railway route map',
+    'a geographic map with a highlighted path',
+    'a map with a colored line showing a journey',
+]
+NOT_MAP_PROMPTS = [
+    'a train moving through landscape',
+    'view from a train window',
+    'train tracks in countryside',
+    'a train station',
+]
+
+GRAPHIC_PROMPTS = [
+    'a graphic overlay on a video',
+    'text on screen',
+    'a logo or watermark on a video',
+    'a title card or channel graphic',
+]
+NOT_GRAPHIC_PROMPTS = [
+    'a train moving through landscape',
+    'view from a train window',
+    'train tracks in countryside',
+]
+
+
+def detect_all(frames: list, cfg: dict, clip_model=None, clip_preprocess=None,
+               device='cpu') -> tuple:
+    """
+    Run all detectors on frames.
+    Returns (frames, journey_start, map_start, map_end).
+    """
+    frames = _detect_stationary(frames, cfg)
+    frames = _detect_tunnels(frames, cfg)
+    frames, map_start, map_end, journey_start = _detect_map(
+        frames, cfg, clip_model, clip_preprocess, device
+    )
+    frames = _detect_bridges(frames, cfg, clip_model, clip_preprocess, device)
+    frames = _detect_graphics(frames, cfg, clip_model, clip_preprocess, device)
+
+    return frames, journey_start, map_start, map_end
+
+
+# ── Stationary detector ───────────────────────────────────────────────────
+
+def _detect_stationary(frames: list, cfg: dict) -> list:
+    """
+    Flag frames where the train is stationary using optical flow.
+    """
+    thresh = cfg['detection']['optical_flow_thresh']
+    prev_gray = None
+
+    for rec in frames:
+        img  = cv2.imread(rec['path'], cv2.IMREAD_GRAYSCALE)
+        img  = cv2.resize(img, (320, 180))
+
+        if prev_gray is not None:
+            flow = cv2.calcOpticalFlowFarneback(
+                prev_gray, img, None,
+                pyr_scale=0.5, levels=3, winsize=15,
+                iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+            )
+            magnitude = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2).mean()
+        else:
+            magnitude = 0.0
+
+        rec['flow']          = float(magnitude)
+        rec['is_stationary'] = magnitude < thresh
+        prev_gray = img
+
+    n = sum(r['is_stationary'] for r in frames)
+    print(f'  Stationary frames: {n}/{len(frames)}')
+    return frames
+
+
+# ── Tunnel detector ───────────────────────────────────────────────────────
+
+def _detect_tunnels(frames: list, cfg: dict) -> list:
+    brightness_thresh = cfg['detection']['tunnel_brightness']
+    min_consecutive   = cfg['detection']['tunnel_min_frames']
+
+    for rec in frames:
+        img = cv2.imread(rec['path'], cv2.IMREAD_GRAYSCALE)
+        rec['brightness'] = float(img.mean())
+
+    # Flag tunnel entries AND tunnel interior frames
+    tunnel_entries  = set()
+    tunnel_interior = set()
+    dark_run        = 0
+
+    for i, rec in enumerate(frames):
+        if rec['brightness'] < brightness_thresh:
+            dark_run += 1
+            if dark_run == min_consecutive:
+                # Flag entry
+                entry_idx = i - min_consecutive + 1
+                tunnel_entries.add(frames[entry_idx]['frame_idx'])
+            if dark_run > min_consecutive:
+                # Flag interior
+                tunnel_interior.add(rec['frame_idx'])
+        else:
+            dark_run = 0
+
+    for rec in frames:
+        rec['is_tunnel_entry']    = rec['frame_idx'] in tunnel_entries
+        rec['is_tunnel_interior'] = rec['frame_idx'] in tunnel_interior
+
+    print(f'  Tunnel entries:  {len(tunnel_entries)}')
+    print(f'  Tunnel interior: {len(tunnel_interior)} frames')
+    return frames
+
+
+# ── Map detector ──────────────────────────────────────────────────────────
+
+def _detect_map(frames: list, cfg: dict, clip_model, clip_preprocess,
+                device: str) -> tuple:
+
+    if not cfg.get('has_map', False):
+        print('  No map intro — processing full video.')
+        for rec in frames:
+            rec['map_score'] = 0.0
+        return frames, 0, 0, 0
+
+    # Run map detection
+    print('  Detecting map intro...')
+    if not cfg.get('has_map', False):
+        print('  No map intro — processing full video.')
+        for rec in frames:
+            rec['map_score'] = 0.0
+        return frames, 0, 0, 0
+
+    # Run map detection
+    print('  Detecting map intro...')
+    n_check      = cfg['detection']['map_check_frames']
+    min_frames   = cfg['detection']['map_min_frames']
+    buffer_start = cfg['detection']['map_buffer_start_sec']
+    buffer_end   = cfg['detection']['map_buffer_end_sec']
+    interval_sec = cfg['frames']['interval_sec']
+    threshold    = cfg['detection'].get('map_score_threshold', 0.05)
+
+    all_prompts  = MAP_PROMPTS + NOT_MAP_PROMPTS
+    text_tokens  = clip.tokenize(all_prompts).to(device)
+
+    with torch.no_grad():
+        text_features = clip_model.encode_text(text_tokens)
+        text_features /= text_features.norm(dim=-1, keepdim=True)
+
+    map_scores = []
+    for rec in frames[:min(n_check, len(frames))]:
+        img = clip_preprocess(
+            Image.open(rec['path']).convert('RGB')
+        ).unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            img_features = clip_model.encode_image(img)
+            img_features /= img_features.norm(dim=-1, keepdim=True)
+            sims = (img_features @ text_features.T).squeeze(0).cpu().numpy()
+
+        score = sims[:len(MAP_PROMPTS)].mean() - sims[len(MAP_PROMPTS):].mean()
+        rec['map_score'] = float(score)
+        map_scores.append(score)
+
+    map_indices = [i for i, s in enumerate(map_scores) if s > threshold]
+
+    if map_indices:
+        map_start     = max(0, frames[map_indices[0]]['timestamp']  - buffer_start)
+        map_end       = frames[map_indices[-1]]['timestamp'] + buffer_end
+        journey_start = map_end + interval_sec
+        print(f'  Map detected: {map_start:.0f}s → {map_end:.0f}s')
+        print(f'  Journey starts at: {journey_start:.0f}s')
+    else:
+        print('  No map detected in first frames — using full video.')
+        map_start     = 0
+        map_end       = 0
+        journey_start = 0
+
+    return frames, map_start, map_end, journey_start
+
+
+# ── Bridge detector ───────────────────────────────────────────────────────
+
+def _detect_bridges(frames: list, cfg: dict, clip_model, clip_preprocess,
+                    device: str) -> list:
+    """
+    Flag bridge frames using CLIP zero-shot classification.
+    Requires embeddings to already be stored in frame records.
+    """
+    top_n       = cfg['detection']['bridge_top_n']
+    all_prompts = BRIDGE_PROMPTS + NOT_BRIDGE_PROMPTS
+    text_tokens = clip.tokenize(all_prompts).to(device)
+
+    with torch.no_grad():
+        text_features = clip_model.encode_text(text_tokens)
+        text_features /= text_features.norm(dim=-1, keepdim=True)
+
+    for rec in frames:
+        img = clip_preprocess(
+            Image.open(rec['path']).convert('RGB')
+        ).unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            img_features = clip_model.encode_image(img)
+            img_features /= img_features.norm(dim=-1, keepdim=True)
+            sims = (img_features @ text_features.T).squeeze(0).cpu().numpy()
+
+        rec['bridge_score'] = float(
+            sims[:len(BRIDGE_PROMPTS)].mean() - sims[len(BRIDGE_PROMPTS):].mean()
+        )
+
+    threshold = sorted(
+        [r['bridge_score'] for r in frames], reverse=True
+    )[min(top_n, len(frames)) - 1]
+
+    for rec in frames:
+        rec['is_bridge'] = rec['bridge_score'] >= threshold
+
+    print(f'  Bridge candidates: {sum(r["is_bridge"] for r in frames)}')
+    return frames
+
+
+# ── Graphics detector ─────────────────────────────────────────────────────
+
+def _detect_graphics(frames: list, cfg: dict, clip_model, clip_preprocess,
+                     device: str) -> list:
+    """
+    Flag frames that are likely channel graphics or overlays to exclude.
+    """
+    all_prompts = GRAPHIC_PROMPTS + NOT_GRAPHIC_PROMPTS
+    text_tokens = clip.tokenize(all_prompts).to(device)
+
+    with torch.no_grad():
+        text_features = clip_model.encode_text(text_tokens)
+        text_features /= text_features.norm(dim=-1, keepdim=True)
+
+    for rec in frames:
+        img = clip_preprocess(
+            Image.open(rec['path']).convert('RGB')
+        ).unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            img_features = clip_model.encode_image(img)
+            img_features /= img_features.norm(dim=-1, keepdim=True)
+            sims = (img_features @ text_features.T).squeeze(0).cpu().numpy()
+
+        rec['graphic_score'] = float(
+            sims[:len(GRAPHIC_PROMPTS)].mean() - sims[len(GRAPHIC_PROMPTS):].mean()
+        )
+        rec['is_graphic'] = rec['graphic_score'] > 0
+
+    n = sum(r['is_graphic'] for r in frames)
+    print(f'  Graphic frames flagged: {n}')
+    return frames

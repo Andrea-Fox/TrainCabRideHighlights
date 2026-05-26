@@ -1,0 +1,64 @@
+# ── Video source ────────────────────────────────────────────────────────
+video:
+  url: ""                    # YouTube URL (leave empty if using local file)
+  local_path: ""             # local video path (leave empty if downloading)
+  output_dir: "output"
+
+# ── Frame extraction ────────────────────────────────────────────────────
+frames:
+  interval_sec: 3            # one frame every N seconds
+
+# ── Detection ───────────────────────────────────────────────────────────
+detection:
+  tunnel_brightness: 40      # mean brightness below this → tunnel
+  tunnel_min_frames: 3       # min consecutive dark frames to confirm tunnel
+  optical_flow_thresh: 0.5   # flow magnitude below this → stationary
+  bridge_top_n: 10           # number of bridge candidates to flag
+  map_min_frames: 3          # min consecutive positive frames to confirm map
+  map_buffer_start_sec: 3    # seconds before map to include in intro
+  map_buffer_end_sec: 3      # seconds after map to include in intro
+  map_check_frames: 60       # how many frames to check for map (from start)
+  map_score_threshold: 0.05  # minimum CLIP score to confirm map frame
+
+# ── Embeddings ──────────────────────────────────────────────────────────
+embeddings:
+  model: "ViT-B/32"
+  batch_size: 64
+
+# ── Scoring and clustering ───────────────────────────────────────────────
+scoring:
+  n_clusters: 10
+  top_n_global: 15
+  top_n_local: 15
+  segment_duration_sec: 300  # sliding window size
+  segment_overlap_sec: 60    # overlap between windows
+
+# ── Preview intro ────────────────────────────────────────────────────────
+intro:
+  n_preview_clips: 3       # number of preview clips
+  preview_clip_sec: 5      # duration of each preview clip
+  xfade_duration: 0.5  
+
+# ── Highlight selection ──────────────────────────────────────────────────
+highlights:
+  dedup_min_gap_sec: 15       # minimum gap between highlights
+  merge_gap_sec: 15           # merge clips closer than this
+  max_tunnel_sec: 10          # max consecutive seconds of tunnel content per clip
+  tunnel_entry_grace_sec: 3.0
+  min_clip_duration_sec: 20
+  target_clip_duration_sec: 25
+  max_clip_duration_sec: 35
+  clip_before_ratio: 0.4      # fraction of clip duration before highlight frame
+  clip_after_ratio: 0.6       # fraction of clip duration after highlight frame
+
+# ── Transitions ─────────────────────────────────────────────────────────
+transitions:
+  fade_duration_sec: 0.5
+  crf: 23
+  preset: "fast"
+  intro_transition: "xfade"   # "xfade" for smooth crossfade, "fade" for black screen
+  video_transition: "fade"    # "xfade" for smooth crossfade, "fade" for black screen
+
+# ── Arrival segment ──────────────────────────────────────────────────────
+arrival:
+  duration_sec: 60
