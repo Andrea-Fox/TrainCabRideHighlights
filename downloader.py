@@ -44,7 +44,7 @@ def download_video(url: str, output_dir: Path, cfg: dict,
 
     
     ydl_opts = {
-        'format'             : 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720]',
+        'format'             : 'bestvideo[height=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
         'merge_output_format': 'mp4',
         'outtmpl'            : str(video_path),
         'noplaylist'         : True,
@@ -63,7 +63,7 @@ def download_video(url: str, output_dir: Path, cfg: dict,
     
     import yt_dlp
     ydl_opts = {
-    'format'             : 'bestvideo[height<=720][vcodec^=avc1]+bestaudio[ext=m4a]/best[height<=720]',
+    'format'             : 'bestvideo[height=1080][vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo[vcodec^=avc1]+bestaudio[ext=m4a]/bestvideo+bestaudio/best',
     'merge_output_format': 'mp4',
     'outtmpl'            : str(video_path),
     'noplaylist'         : True,
