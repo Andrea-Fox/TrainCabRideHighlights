@@ -9,7 +9,8 @@ YouTube URL / local file
     ↓ downloader.py      — yt-dlp download with progress bar
     ↓ extractor.py       — ffmpeg frame extraction (1 frame every 3s)
     ↓ embedder.py        — CLIP ViT-B/32 embeddings for all frames
-    ↓ detector.py        — tunnel, bridge, map, stationary, graphic detection
+    ↓ detector.py        — tunnel, bridge, map, stationary, graphic, non-scenic detection
+    ↓ aesthetic.py       — LAION aesthetic predictor (CLIP ViT-L/14 + MLP) per-frame scores
     ↓ scorer.py          — global/local diversity scoring + k-means clustering
     ↓ highlighter.py     — candidate selection, merging, deduplication
     ↓ editor.py          — clip extraction + transitions + concatenation
@@ -133,13 +134,15 @@ intro:
 - **Map** — CLIP zero-shot against route map prompts (only if --map yes)
 - **Stationary** — optical flow magnitude below threshold
 - **Graphic** — CLIP zero-shot against channel overlay/logo prompts
+- **Non-scenic** — three-pronged exclusion: overexposed/blank frames (mean brightness > 220), frozen video feed (near-zero pixel diff between consecutive frames), and CLIP zero-shot against non-scenery prompts (cab interior, obscured lens, glitches)
 
 ## Scoring
 - **Global score** — cosine distance from mean embedding of whole journey
 - **Local score** — cosine distance from mean embedding of sliding 5-min window
+- **Aesthetic score** — LAION improved-aesthetic-predictor MLP on CLIP ViT-L/14 embeddings, normalised to [0, 1] per video
 - **Cluster highlight** — frame furthest from centroid in each k-means cluster
 - **Cluster representative** — frame closest to centroid (average scene)
-- **Combined score** — weighted sum: 0.3 global + 0.3 local + 0.2 tunnel/bridge + 0.2 cluster highlight
+- **Combined score** — weighted sum: 0.25 global + 0.25 local + 0.20 aesthetic + 0.15 tunnel/bridge + 0.15 cluster highlight
 
 ## Thumbnails
 - Two versions generated: A (most average) and B (most diverse)
@@ -154,7 +157,7 @@ intro:
 - `--skip` correctly sets journey_start but first boundary clip still needs explicit floor
 
 ## Next Steps
-- Upload 2 videos/day for a month to "Train Cabride Highlights" YouTube channel
+- Upload 1 video/day for a month to "Train Cabride Highlights" YouTube channel
 - Track A/B thumbnail performance (CTR per thumbnail version)
 - Awaiting response from Rail Relaxation for potential collaboration
 - Open source the code once sufficiently refined

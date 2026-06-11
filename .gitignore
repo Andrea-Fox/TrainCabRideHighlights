@@ -1,0 +1,14 @@
+# Content discovery outputs
+automatic_content_discovery.py
+content_discovery_agent.py
+possible_videos/
+*.csv
+
+# Thumbnail flag cache
+.flag_cache/
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/

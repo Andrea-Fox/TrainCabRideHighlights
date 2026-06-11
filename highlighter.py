@@ -38,15 +38,59 @@ def trim_tunnel_content(highlights: list, boundaries: list,
     return trimmed_boundaries
 
 
+def _trim_stationary_start(boundaries: list, frames: list) -> list:
+    """
+    If a clip opens on a stationary section, advance the start time to the
+    last stationary frame of that initial run — i.e. the moment just before
+    the train starts moving, so the clip begins with motion.
+    """
+    sorted_frames = sorted(frames, key=lambda r: r['timestamp'])
+    trimmed       = []
+
+    for (start, end) in boundaries:
+        # Frames that fall within this clip, in time order
+        clip_frames = [r for r in sorted_frames if start <= r['timestamp'] <= end]
+
+        last_stationary_t = None
+        for rec in clip_frames:
+            if rec.get('is_stationary', False):
+                last_stationary_t = rec['timestamp']
+            else:
+                break   # first moving frame — stop scanning
+
+        if last_stationary_t is not None and last_stationary_t < end:
+            start = last_stationary_t   # start at the last stopped frame
+
+        trimmed.append((start, end))
+
+    n_trimmed = sum(
+        1 for (orig_s, _), (new_s, _) in zip(boundaries, trimmed)
+        if new_s != orig_s
+    )
+    if n_trimmed:
+        print(f'  Trimmed stationary opening from {n_trimmed} clip(s).')
+
+    return trimmed
+
+
+MAX_CLIPS = 30
 
 def select_highlights(frames_to_process: list, frames: list,
                       embedding_matrix: np.ndarray,
                       cfg: dict,
                       journey_start: float = 0) -> tuple:
     highlights = _select_candidates(frames_to_process, cfg)
+
+    # Cap to MAX_CLIPS by keeping highest-scored candidates
+    if len(highlights) > MAX_CLIPS:
+        highlights = sorted(highlights, key=lambda r: -r['combined_score'])[:MAX_CLIPS]
+        highlights.sort(key=lambda r: r['timestamp'])
+        print(f'  Capped to {MAX_CLIPS} clips.')
+
     durations  = _compute_durations(highlights, frames_to_process, cfg)
     highlights, durations = _merge_nearby(highlights, durations, cfg)
     boundaries = _compute_boundaries(highlights, durations, cfg, journey_start)
+    boundaries = _trim_stationary_start(boundaries, frames)
 
     print(f'  {len(highlights)} highlights selected.')
     return highlights, durations, boundaries
@@ -67,6 +111,7 @@ def _select_candidates(frames: list, cfg: dict) -> list:
         r for r in frames
         if not r.get('is_tunnel_interior', False)
         and not r.get('is_graphic', False)
+        and not r.get('is_non_scenic', False)
     ]
 
     # Hard includes
@@ -74,6 +119,7 @@ def _select_candidates(frames: list, cfg: dict) -> list:
         r for r in eligible_frames
         if r.get('is_tunnel_entry') or r.get('is_bridge')
         and not r.get('is_graphic', False)
+        and not r.get('is_non_scenic', False)
     ]
 
     # Cluster highlights and representatives
@@ -100,18 +146,20 @@ def _select_candidates(frames: list, cfg: dict) -> list:
     
 
     for rec in hard + cluster_highlights + cluster_reps + top_global + top_local:
-        if rec['frame_idx'] not in seen and not rec.get('is_graphic', False):
+        if rec['frame_idx'] not in seen and not rec.get('is_graphic', False) \
+                and not rec.get('is_non_scenic', False):
             all_candidates.append(rec)
             seen.add(rec['frame_idx'])
 
     # Compute combined score
     for rec in all_candidates:
         rec['combined_score'] = (
-            rec['global_score'] * 0.3 +
-            rec['local_score']  * 0.3 +
+            rec['global_score']    * 0.25 +
+            rec['local_score']     * 0.25 +
+            rec.get('aesthetic_score', 0.0) * 0.2 +
             float(rec.get('is_tunnel_entry', False) or
-                  rec.get('is_bridge', False)) * 0.2 +
-            float(rec.get('is_cluster_highlight', False)) * 0.2
+                  rec.get('is_bridge', False)) * 0.15 +
+            float(rec.get('is_cluster_highlight', False)) * 0.15
         )
 
     # Sort by score then deduplicate by time

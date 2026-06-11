@@ -49,6 +49,22 @@ NOT_GRAPHIC_PROMPTS = [
     'train tracks in countryside',
 ]
 
+NON_SCENIC_PROMPTS = [
+    'a blank or solid color screen',
+    'a white or overexposed screen',
+    'camera lens obscured or covered',
+    'frozen or glitched video frame',
+    'camera pointing at the interior of a vehicle cab',
+    'camera pointing at the ceiling or floor',
+    'heavy lens flare blocking the view',
+]
+NOT_NON_SCENIC_PROMPTS = [
+    'scenic train journey through landscape',
+    'view from a train cab showing the track ahead',
+    'train tracks through countryside or mountains',
+    'panoramic view from a moving train',
+]
+
 
 def detect_all(frames: list, cfg: dict, clip_model=None, clip_preprocess=None,
                device='cpu') -> tuple:
@@ -63,6 +79,7 @@ def detect_all(frames: list, cfg: dict, clip_model=None, clip_preprocess=None,
     )
     frames = _detect_bridges(frames, cfg, clip_model, clip_preprocess, device)
     frames = _detect_graphics(frames, cfg, clip_model, clip_preprocess, device)
+    frames = _detect_non_scenic(frames, cfg, clip_model, clip_preprocess, device)
 
     return frames, journey_start, map_start, map_end
 
@@ -275,4 +292,70 @@ def _detect_graphics(frames: list, cfg: dict, clip_model, clip_preprocess,
 
     n = sum(r['is_graphic'] for r in frames)
     print(f'  Graphic frames flagged: {n}')
+    return frames
+
+
+# ── Non-scenic detector ───────────────────────────────────────────────────
+
+def _detect_non_scenic(frames: list, cfg: dict, clip_model, clip_preprocess,
+                       device: str) -> list:
+    """
+    Flag frames that are not showing actual scenery:
+      - Overexposed / near-white frames (camera pointing at bright light)
+      - Frozen video feed (near-zero pixel change between consecutive frames)
+      - CLIP-based non-scenic content (cab interior, obscured lens, glitches)
+    """
+    overexposed_thresh = cfg['detection'].get('overexposed_brightness', 220)
+    frozen_diff_thresh = cfg['detection'].get('frozen_frame_diff_thresh', 2.0)
+    clip_threshold     = cfg['detection'].get('non_scenic_score_threshold', 0.05)
+
+    all_prompts = NON_SCENIC_PROMPTS + NOT_NON_SCENIC_PROMPTS
+    text_tokens = clip.tokenize(all_prompts).to(device)
+
+    with torch.no_grad():
+        text_features = clip_model.encode_text(text_tokens)
+        text_features /= text_features.norm(dim=-1, keepdim=True)
+
+    prev_gray = None
+
+    for rec in frames:
+        img_gray = cv2.imread(rec['path'], cv2.IMREAD_GRAYSCALE)
+        img_gray = cv2.resize(img_gray, (320, 180))
+
+        # Overexposed / blank frame (bright solid color)
+        is_overexposed = float(img_gray.mean()) > overexposed_thresh
+
+        # Frozen frame: near-zero mean absolute difference from previous frame
+        # (distinguishable from stationary train — the entire pixel grid is static)
+        if prev_gray is not None:
+            mad = float(np.abs(img_gray.astype(np.float32) - prev_gray.astype(np.float32)).mean())
+        else:
+            mad = frozen_diff_thresh + 1.0  # first frame: not frozen
+        is_frozen = mad < frozen_diff_thresh and not rec.get('is_tunnel_interior', False)
+        prev_gray = img_gray
+
+        # CLIP-based non-scenic classification
+        img_pil = clip_preprocess(
+            Image.open(rec['path']).convert('RGB')
+        ).unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            img_features = clip_model.encode_image(img_pil)
+            img_features /= img_features.norm(dim=-1, keepdim=True)
+            sims = (img_features @ text_features.T).squeeze(0).cpu().numpy()
+
+        clip_score = float(
+            sims[:len(NON_SCENIC_PROMPTS)].mean() - sims[len(NON_SCENIC_PROMPTS):].mean()
+        )
+
+        rec['non_scenic_score'] = clip_score
+        rec['is_overexposed']   = is_overexposed
+        rec['is_frozen']        = is_frozen
+        rec['is_non_scenic']    = is_overexposed or is_frozen or (clip_score > clip_threshold)
+
+    n_total       = sum(r['is_non_scenic']  for r in frames)
+    n_overexposed = sum(r['is_overexposed'] for r in frames)
+    n_frozen      = sum(r['is_frozen']      for r in frames)
+    print(f'  Non-scenic frames flagged: {n_total} '
+          f'(overexposed: {n_overexposed}, frozen: {n_frozen})')
     return frames

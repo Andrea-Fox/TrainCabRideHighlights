@@ -241,7 +241,7 @@ def create_preview_intro(video_path: Path, frames_to_process: list,
             ffmpeg
             .input(str(p))
             .output(str(out_path), vcodec='libx264', acodec='aac',
-                    crf=crf, preset=preset, loglevel='error')
+                    crf=crf, preset=preset, pix_fmt='yuv420p', loglevel='error')
             .overwrite_output()
             .run()
         )
@@ -270,7 +270,7 @@ def create_preview_intro(video_path: Path, frames_to_process: list,
                 ffmpeg
                 .input(str(p))
                 .output(str(out_path), vf=vf, vcodec='libx264', acodec='aac',
-                        crf=crf, preset=preset, loglevel='error')
+                        crf=crf, preset=preset, pix_fmt='yuv420p', loglevel='error')
                 .overwrite_output()
                 .run()
             )
@@ -327,7 +327,7 @@ def create_preview_intro(video_path: Path, frames_to_process: list,
             vf=f'fade=t=out:st={fade_out_start:.3f}:d={xfade_dur}',
             af=f'afade=t=out:st={fade_out_start:.3f}:d={xfade_dur}',  # audio fade too
             vcodec='libx264', acodec='aac',
-            crf=crf, preset=preset, loglevel='error'
+            crf=crf, preset=preset, pix_fmt='yuv420p', loglevel='error'
         )
         .overwrite_output()
         .run()
@@ -428,6 +428,19 @@ def extract_clips(video_path: Path, highlights: list, boundaries: list,
     # Ensure arrival doesn't start before journey
     arrival_start  = max(arrival_start, journey_start)
 
+    # Cut arrival clip the moment the train stops (first stationary frame
+    # after arrival_start), so we don't linger after the final station stop.
+    # Never search past arrival_end so that skip_end_sec is a hard cap.
+    if frames_to_process:
+        stop_frames = [
+            r for r in frames_to_process
+            if arrival_start <= r['timestamp'] < arrival_end
+            and r.get('is_stationary', False)
+        ]
+        if stop_frames:
+            arrival_end = stop_frames[0]['timestamp']
+            print(f'  Train stopped at {arrival_end:.0f}s — trimming arrival end.')
+
     # Extract arrival clip
     arrival_path = clips_dir / 'arrival.mp4'
     (
@@ -438,9 +451,9 @@ def extract_clips(video_path: Path, highlights: list, boundaries: list,
         .run()
     )
     clip_paths.append(arrival_path)
-    
-    print(f'  Arrival: {arrival_start:.0f}s → {video_duration:.0f}s '
-          f'({arrival_duration:.0f}s)')
+
+    print(f'  Arrival: {arrival_start:.0f}s → {arrival_end:.0f}s '
+          f'({arrival_end - arrival_start:.1f}s)')
 
     return clip_paths
 
@@ -486,6 +499,7 @@ def add_transitions(clip_paths: list, output_dir: Path, cfg: dict) -> list:
                 vcodec='libx264',
                 crf=crf,
                 preset=preset,
+                pix_fmt='yuv420p',
                 loglevel='error'
             )
             .overwrite_output()
@@ -514,7 +528,7 @@ def concatenate(clip_paths: list, output_dir: Path) -> Path:
         for p in clip_paths:
             f.write(f"file '{Path(p).resolve()}'\n")
 
-    reel_path = output_dir / 'highlight_reel.mp4'
+    reel_path = output_dir / f'{output_dir.name}.mp4'
     (
         ffmpeg
         .input(str(concat_file), format='concat', safe=0)
@@ -561,6 +575,7 @@ def _xfade_two_clips(clip1: Path, clip2: Path, output: Path,
         '-acodec', 'aac',
         '-crf', str(crf),
         '-preset', preset,
+        '-pix_fmt', 'yuv420p',
         '-loglevel', 'error',
         str(output)
     ]

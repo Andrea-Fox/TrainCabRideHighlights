@@ -19,11 +19,19 @@ detection:
   map_buffer_end_sec: 3      # seconds after map to include in intro
   map_check_frames: 60       # how many frames to check for map (from start)
   map_score_threshold: 0.05  # minimum CLIP score to confirm map frame
+  non_scenic_score_threshold: 0.05  # CLIP score above which a frame is non-scenic
+  overexposed_brightness: 220       # mean brightness above this → overexposed/blank
+  frozen_frame_diff_thresh: 2.0     # mean absolute pixel diff below this → frozen feed
 
 # ── Embeddings ──────────────────────────────────────────────────────────
 embeddings:
   model: "ViT-B/32"
   batch_size: 64
+
+# ── Aesthetic predictor ──────────────────────────────────────────────────
+aesthetic:
+  enabled: true              # load CLIP ViT-L/14 + LAION MLP for aesthetic scoring
+  # Weights: global 0.25, local 0.25, aesthetic 0.20, special 0.15, cluster 0.15
 
 # ── Scoring and clustering ───────────────────────────────────────────────
 scoring:
@@ -54,7 +62,7 @@ highlights:
 # ── Transitions ─────────────────────────────────────────────────────────
 transitions:
   fade_duration_sec: 0.5
-  crf: 23
+  crf: 18
   preset: "fast"
   intro_transition: "xfade"   # "xfade" for smooth crossfade, "fade" for black screen
   video_transition: "fade"    # "xfade" for smooth crossfade, "fade" for black screen

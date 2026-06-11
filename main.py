@@ -14,7 +14,9 @@ from detector    import detect_all
 from scorer      import compute_scores
 from highlighter import select_highlights
 from editor      import extract_clips, add_transitions, concatenate
-from thumbnail    import generate_thumbnails
+from thumbnail    import (generate_thumbnails, extract_stations, confirm_stations,
+                          _get_country_code, _confirm_country)
+from aesthetic   import load_aesthetic_predictor, compute_aesthetic_scores
 
 
 BASE_DIR = Path.home() / 'train_highlights_data'
@@ -37,6 +39,28 @@ def get_project_dir(title: str) -> Path:
     project_dir.mkdir(parents=True, exist_ok=True)
     return project_dir
 
+
+def _confirm_journey(title: str) -> tuple:
+    """
+    Extract and confirm stations + country codes before processing starts.
+    Returns (origin, destination, origin_cc, dest_cc).
+    """
+    print('\n' + '─' * 60)
+    print('  Journey confirmation')
+    print('─' * 60)
+
+    origin, destination = extract_stations(title)
+    origin, destination = confirm_stations(origin, destination)
+
+    print('\n  Fetching country codes...')
+    origin_cc = _get_country_code(origin)      if origin      else None
+    dest_cc   = _get_country_code(destination) if destination else None
+    origin_cc = _confirm_country(origin,      origin_cc)
+    dest_cc   = _confirm_country(destination, dest_cc)
+
+    print(f'\n  ✓  {origin} ({origin_cc or "?"})  →  {destination} ({dest_cc or "?"})')
+    print('─' * 60 + '\n')
+    return origin, destination, origin_cc, dest_cc
 
 def load_or_compute_embeddings(frames, cfg, clip_model, clip_preprocess,
                                 device, project_dir):
@@ -124,16 +148,19 @@ def main():
             channel_url  = info.get('uploader_url', '')
             print(f'  Title:   {title}')
             print(f'  Channel: {channel_name} ({channel_url})')
-        
 
-        project_dir = get_project_dir(safe_title)
+        # ── Confirm journey before downloading ───────────────────────────
+        origin, destination, origin_cc, dest_cc = _confirm_journey(title)
+
+        journey_name = f'{origin} - {destination}' if origin and destination else safe_title
+        project_dir = get_project_dir(journey_name)
         videos_dir  = project_dir / 'videos'
         videos_dir.mkdir(parents=True, exist_ok=True)
 
         video_path  = download_video(url, temp_dir, cfg, title=safe_title)
 
-        # Move to project folder named after video
-        project_dir = get_project_dir(safe_title)
+        # Move to project folder named after journey
+        project_dir = get_project_dir(journey_name)
         videos_dir  = project_dir / 'videos'
         videos_dir.mkdir(parents=True, exist_ok=True)
         final_path  = videos_dir / video_path.name
@@ -151,7 +178,10 @@ def main():
         # the video input is flodrer + video.mp4, so we can use the folder name as project dir
         project_dir = video_path.parent.parent
         print(f'\n[1/8] Using local video: {video_path}')
-        # print(f'\n[1/8] Using local video: {video_path}')
+
+        # ── Confirm journey before processing ────────────────────────────
+        origin, destination, origin_cc, dest_cc = _confirm_journey(title)
+
     else:
         raise ValueError('Provide either a YouTube URL or a local video path.')
 
@@ -165,6 +195,14 @@ def main():
     # ── Step 3: Load CLIP ────────────────────────────────────────────────
     print('\n[3/8] Loading CLIP...')
     clip_model, clip_preprocess = load_clip(cfg, device)
+
+    aesthetic_clip_model = None
+    aesthetic_clip_preprocess = None
+    aesthetic_mlp = None
+    if cfg.get('aesthetic', {}).get('enabled', True):
+        print('\n[3b/8] Loading aesthetic predictor...')
+        aesthetic_clip_model, aesthetic_clip_preprocess, aesthetic_mlp = \
+            load_aesthetic_predictor(device)
 
     # ── Step 4: Compute or load embeddings ───────────────────────────────
     print('\n[4/8] Computing CLIP embeddings...')
@@ -191,6 +229,47 @@ def main():
     frames_to_process, embedding_matrix_journey = compute_scores(
         frames_to_process, embedding_matrix_journey, video_duration, cfg
     )
+
+    # ── Step 6b: Aesthetic scoring ───────────────────────────────────────
+    if aesthetic_mlp is not None:
+        print('\n[6b/8] Running aesthetic scoring...')
+        aesthetic_cache = project_dir / 'embeddings' / 'aesthetic_scores.npy'
+        frames_to_process = compute_aesthetic_scores(
+            frames_to_process,
+            aesthetic_clip_model, aesthetic_clip_preprocess,
+            aesthetic_mlp, device,
+            batch_size=cfg['embeddings']['batch_size'],
+            cache_path=aesthetic_cache,
+        )
+    else:
+        for rec in frames_to_process:
+            rec.setdefault('aesthetic_score', 0.0)
+
+    # ── Save frame data cache (used by make_short.py) ────────────────────
+    import json as _json
+
+    class _NumpyEncoder(_json.JSONEncoder):
+        def default(self, obj):
+            if isinstance(obj, __import__('numpy').bool_):    return bool(obj)
+            if isinstance(obj, __import__('numpy').integer):  return int(obj)
+            if isinstance(obj, __import__('numpy').floating): return float(obj)
+            return super().default(obj)
+
+    _CACHE_KEYS = [
+        'frame_idx', 'timestamp', 'path', 'brightness',
+        'global_score', 'local_score', 'aesthetic_score',
+        'cluster', 'is_cluster_rep', 'is_cluster_highlight',
+        'is_tunnel_interior', 'is_tunnel_entry', 'is_bridge',
+        'is_stationary', 'is_graphic', 'is_non_scenic',
+    ]
+    _frame_cache = {
+        'journey_start': journey_start,
+        'frames': [{k: rec.get(k) for k in _CACHE_KEYS} for rec in frames_to_process],
+    }
+    _frame_cache_path = project_dir / 'embeddings' / 'frame_data.json'
+    with open(_frame_cache_path, 'w') as _f:
+        _json.dump(_frame_cache, _f, cls=_NumpyEncoder)
+    print(f'  Frame data cached to {_frame_cache_path}')
 
     # ── Step 7: Select highlights ────────────────────────────────────────
     print('\n[7/8] Selecting highlights...')
@@ -225,17 +304,35 @@ def main():
 
     # ── Step 9: Thumbnails ───────────────────────────────────────────────────────────
     print('\nGenerating thumbnails...')    
-    thumb_a, thumb_b, origin, destination = generate_thumbnails(
+    *thumbs, origin, destination = generate_thumbnails(
         frames_to_process,
         embedding_matrix_journey,
         title,
         project_dir,
         clip_model=clip_model,
         clip_preprocess=clip_preprocess,
-        device=device
+        device=device,
+        origin=origin,
+        destination=destination,
+        origin_cc=origin_cc,
+        dest_cc=dest_cc,
     )
-    print(f'  Thumbnail A (average): {thumb_a}')
-    print(f'  Thumbnail B (diverse): {thumb_b}')
+    for i, t in enumerate(thumbs):
+        label = 'average' if i == 0 else f'top-{i}'
+        print(f'  Thumbnail ({label}): {t}')
+
+    # ── Save journey metadata (used by make_short.py) ────────────────────
+    import json as _json_j
+    (project_dir / 'journey.json').write_text(
+        _json_j.dumps({
+            'origin'     : origin,
+            'destination': destination,
+            'origin_cc'  : origin_cc,
+            'dest_cc'    : dest_cc,
+        }),
+        encoding='utf-8',
+    )
+    print('  Journey metadata saved to journey.json')
 
     #  Step 10: generate video description
     from description  import generate_video_description
