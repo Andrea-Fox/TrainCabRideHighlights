@@ -62,6 +62,7 @@ highlights:
 # ── Transitions ─────────────────────────────────────────────────────────
 transitions:
   fade_duration_sec: 0.5
+  shorts_fade_duration_sec: 0.15  # used by Shorts — much snappier
   crf: 18
   preset: "fast"
   intro_transition: "xfade"   # "xfade" for smooth crossfade, "fade" for black screen
