@@ -158,6 +158,10 @@ def _get_duration(path: Path) -> float:
 
 def _find_video(project_dir: Path) -> Path:
     vids = sorted((project_dir / 'videos').glob('*.mp4'))
+    # Exclude the progress-bar version and any generated intro/short files
+    vids = [v for v in vids if '_with_bar' not in v.name
+            and 'route_map_intro' not in v.name
+            and 'short' not in v.name]
     if not vids:
         raise RuntimeError(f'No video found in {project_dir / "videos"}')
     return vids[0]
@@ -805,7 +809,7 @@ def _select_fast_triplets(eligible: list, n_clips: int) -> list:
     return selected
 
 
-def create_fast_short_video(project_dir: Path, cfg: dict,
+def create_fast_short_video_loop(project_dir: Path, cfg: dict,
                              skip_sec: int = 0, device: str = 'cpu') -> Path:
     """
     Build a fast-paced short video (≈30 s) made of ≈5 clips of ≈6 s each.
@@ -1092,5 +1096,5 @@ if __name__ == '__main__':
     # short_path = create_short_video(project_dir, cfg, skip_sec=args.skip, device=device)
     # print(f'\nDone!  →  {short_path}')
 
-    fast_path = create_fast_short_video(project_dir, cfg, skip_sec=args.skip, device=device)
+    fast_path = create_fast_short_video_loop(project_dir, cfg, skip_sec=args.skip, device=device)
     print(f'\nDone!  →  {fast_path}')

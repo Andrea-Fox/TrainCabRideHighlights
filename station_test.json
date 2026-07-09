@@ -1,0 +1,9 @@
+[
+  {"name": "Trondheim S", "lat": 63.4362, "lon": 10.3986, "expected_video_offset_sec": 0},
+  {"name": "Heimdal", "lat": 63.3527, "lon": 10.3606},
+  {"name": "Støren", "lat": 63.0333, "lon": 10.2891},
+  {"name": "Singsås", "lat": 62.9569, "lon": 10.7211},
+  {"name": "Haltdalen", "lat": 62.9017, "lon": 11.1414},
+  {"name": "Ålen", "lat": 62.8442, "lon": 11.2986},
+  {"name": "Røros", "lat": 62.5747, "lon": 11.3842}
+]

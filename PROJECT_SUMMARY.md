@@ -167,3 +167,16 @@ intro:
 - Development machine: Ubuntu, RTX A2000 12GB
 - Pipeline runs fully on GPU for CLIP steps
 - Embedding caching means re-runs skip the most expensive step
+
+
+
+
+
+
+
+
+WHAT SHOULD HAPPEN TO IMPROVE THIS
+ 
+1) have a reliable detector of when we are in a station (still + platform detected, not that hard...) 
+2) have a reliable way of detecting the line we are considering (more or less there already)
+3) improve matching between detected stations and expected stops

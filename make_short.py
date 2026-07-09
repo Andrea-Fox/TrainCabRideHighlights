@@ -155,6 +155,10 @@ def _get_duration(path: Path) -> float:
 
 def _find_video(project_dir: Path) -> Path:
     vids = sorted((project_dir / 'videos').glob('*.mp4'))
+    # Exclude the progress-bar version and any generated intro/short files
+    vids = [v for v in vids if '_with_bar' not in v.name
+            and 'route_map_intro' not in v.name
+            and 'short' not in v.name]
     if not vids:
         raise RuntimeError(f'No video found in {project_dir / "videos"}')
     return vids[0]
@@ -965,6 +969,240 @@ def create_fast_short_video(project_dir: Path, cfg: dict,
     total_dur = _get_duration(fast_path)
     print(f'\n  Fast short video: {fast_path}  ({total_dur:.1f} s)')
 
+def create_fast_short_video_loop(project_dir: Path, cfg: dict,
+                             skip_sec: int = 0, device: str = 'cpu') -> Path:
+    """
+    Build a fast-paced short video (≈30 s) made of ≈5 clips of ≈6 s each.
+    Each clip covers the video segment from frame t to frame t+2 (three
+    consecutive frames).  Triplets are chosen by highest average combined
+    score; any two selected triplets must start at least MIN_CLIP_GAP_SEC
+    (30 s) apart to guarantee scene diversity.
+
+    Output: <project_dir>/short_video/fast_short_video.mp4
+    """
+    short_dir = project_dir / 'short_video'
+    short_dir.mkdir(parents=True, exist_ok=True)
+
+    video_path     = _find_video(project_dir)
+    video_duration = _get_duration(video_path)
+
+    # ── Load / compute frame data (reuses the same cache as create_short_video) ──
+    cached = _load_frame_cache(project_dir)
+    if cached is not None:
+        journey_start, journey_frames = cached
+        print(f'[Fast 1/7] Loaded {len(journey_frames)} scored frames from cache '
+              f'(journey_start={journey_start:.0f}s).')
+    else:
+        print('[Fast 1/7] No frame cache — loading embeddings and recomputing...')
+        frames, embedding_matrix = _load_frames_and_embeddings(
+            project_dir, cfg, skip_sec
+        )
+
+        print('[Fast 2/7] Loading CLIP and running detectors...')
+        clip_model, clip_preprocess = load_clip(cfg, device)
+        frames, journey_start, _map_start, _map_end = detect_all(
+            frames, cfg, clip_model, clip_preprocess, device
+        )
+
+        journey_frames  = [r for r in frames if r['timestamp'] >= journey_start]
+        journey_indices = [i for i, r in enumerate(frames)
+                           if r['timestamp'] >= journey_start]
+        emb_journey     = embedding_matrix[journey_indices]
+
+        if not journey_frames:
+            raise RuntimeError('No journey frames found — try adjusting --skip.')
+
+        print('[Fast 3/7] Computing scores...')
+        journey_frames, emb_journey = compute_scores(
+            journey_frames, emb_journey, video_duration, cfg
+        )
+
+        print('[Fast 4/7] Loading / computing aesthetic scores...')
+        aesthetic_cache = project_dir / 'embeddings' / 'aesthetic_scores.npy'
+        if aesthetic_cache.exists():
+            scores = np.load(str(aesthetic_cache))
+            if len(scores) == len(journey_frames):
+                for rec, s in zip(journey_frames, scores):
+                    rec['aesthetic_score'] = float(s)
+                print(f'  Loaded {len(scores)} aesthetic scores from cache.')
+            else:
+                aclip, apre, amlp = load_aesthetic_predictor(device)
+                journey_frames = compute_aesthetic_scores(
+                    journey_frames, aclip, apre, amlp, device,
+                    batch_size=cfg['embeddings']['batch_size'],
+                    cache_path=aesthetic_cache,
+                )
+        else:
+            aclip, apre, amlp = load_aesthetic_predictor(device)
+            journey_frames = compute_aesthetic_scores(
+                journey_frames, aclip, apre, amlp, device,
+                batch_size=cfg['embeddings']['batch_size'],
+                cache_path=aesthetic_cache,
+            )
+
+        _save_frame_cache(project_dir, journey_start, journey_frames)
+        print('  Frame data cache written.')
+
+    # ── Combined score ────────────────────────────────────────────────────
+    for rec in journey_frames:
+        rec['combined_score'] = (
+            rec.get('global_score',    0.0) * 0.25 +
+            rec.get('local_score',     0.0) * 0.25 +
+            rec.get('aesthetic_score', 0.0) * 0.20 +
+            float(rec.get('is_tunnel_entry', False) or
+                  rec.get('is_bridge',       False))  * 0.15 +
+            float(rec.get('is_cluster_highlight', False)) * 0.15
+        )
+
+    # ── Filter to eligible frames ─────────────────────────────────────────
+    eligible = [
+        r for r in journey_frames
+        if not r.get('is_tunnel_interior', False)
+        and not r.get('is_graphic',        False)
+        and not r.get('is_non_scenic',     False)
+        and not r.get('is_stationary',     False)
+    ]
+    if not eligible:
+        raise RuntimeError('No eligible frames — check detection thresholds.')
+
+    print('[Fast 5a/7] Re-scoring frames on 9:16 center crop...')
+    eligible = _compute_vertical_aesthetic(eligible, device)
+
+    for rec in eligible:
+        rec['combined_score'] = (
+            rec.get('global_score',    0.0) * 0.25 +
+            rec.get('local_score',     0.0) * 0.25 +
+            rec.get('aesthetic_score', 0.0) * 0.20 +
+            float(rec.get('is_tunnel_entry', False) or
+                  rec.get('is_bridge',       False))  * 0.15 +
+            float(rec.get('is_cluster_highlight', False)) * 0.15
+        )
+
+    # ── Select triplets ───────────────────────────────────────────────────
+    interval_sec = cfg['frames']['interval_sec']
+    clip_dur     = 2 * interval_sec          # frame t → frame t+2 = 2 intervals
+    n_clips      = max(1, round(FAST_SHORT_TOTAL_SEC / clip_dur))
+
+    TAIL_SEC = 4.0
+    HEAD_SEC = 2.0
+
+    triplets = _select_fast_triplets(eligible, n_clips=n_clips)
+    if not triplets:
+        raise RuntimeError('No valid consecutive triplets found...')
+
+    hard_end = video_duration - cfg.get('skip_end_sec', 0)
+    fade_dur = cfg['transitions']['fade_duration_sec']
+
+    origin, destination, origin_cc, dest_cc = _load_journey_metadata(project_dir)
+
+    print('[Fast 5/7] Extracting clips...')
+
+    # ── Loop clip (triplet 0): split into tail (start) and head (end) ────────
+    loop_start = triplets[0][0]['timestamp']
+    loop_end   = min(hard_end, triplets[0][2]['timestamp'])
+
+    tail_path, head_path = _split_clip_for_loop(
+        video_path, loop_start, loop_end, short_dir, cfg,
+        tail_sec=TAIL_SEC, head_sec=HEAD_SEC
+    )
+
+    # ── Middle clips (triplets 1..n-1) ────────────────────────────────────────
+    middle_clips = []
+    for i, frames_trio in enumerate(triplets[1:], start=1):
+        s   = frames_trio[0]['timestamp']
+        e   = min(hard_end, frames_trio[2]['timestamp'])
+        out = short_dir / f'fast_clip_{i+1:02d}.mp4'
+        _extract_and_encode(video_path, s, e, out, cfg)
+        avg = sum(f.get('combined_score', 0.0) for f in frames_trio) / 3.0
+        print(f'  Clip {i+1}: {s:.0f}s → {e:.0f}s  ({e-s:.1f}s)  avg_score={avg:.3f}')
+        middle_clips.append(out)
+
+    # ── Apply banner to tail (first segment shown) and head (last segment) ──
+    print('[Fast 5b/7] Applying banners to loop segments...')
+    tail_bannered = short_dir / 'loop_tail_banner.mp4'
+    _apply_banner(tail_path, tail_bannered, origin or '', destination or '',
+                origin_cc or '', dest_cc or '', cfg)
+
+    head_bannered = short_dir / 'loop_head_banner.mp4'
+    _apply_banner(head_path, head_bannered, origin or '', destination or '',
+                origin_cc or '', dest_cc or '', cfg)
+
+    # ── Burn CTA onto BOTH the first segment (tail) and last segment (head) ──
+    print('[Fast 5c/7] Applying CTA banners...')
+    tail_cta = short_dir / 'loop_tail_banner_cta.mp4'
+    _apply_cta_banner(tail_bannered, tail_cta, cfg)
+
+    head_cta = short_dir / 'loop_head_banner_cta.mp4'
+    _apply_cta_banner(head_bannered, head_cta, cfg)
+
+    # ── Assemble final clip order ─────────────────────────────────────────────
+    raw_clips = [tail_cta] + middle_clips + [head_cta]
+
+    # ── Apply fade transitions ────────────────────────────────────────────────
+    # - tail_cta (first clip): fade-in only, no fade-out (flows into clip 2)
+    # - middle clips: fade-in and fade-out
+    # - head_cta (last clip): fade-out only, no fade-in
+    #   (it's the continuation of tail_cta across the loop seam)
+    print('[Fast 6/7] Adding fade transitions...')
+    faded_clips = []
+    for i, p in enumerate(raw_clips):
+        fp = short_dir / f'fast_clip_{i+1:02d}_faded.mp4'
+        d  = _get_duration(p)
+        # if i == 0:
+        #     vf = f'fade=t=in:st=0:d={fade_dur}'
+        #     af = f'afade=t=in:st=0:d={fade_dur}'
+        if i ==0 or  i == len(raw_clips) - 1:
+            p.rename(fp)
+            faded_clips.append(fp)
+            continue
+        else:
+            fo = max(0.0, d - fade_dur)
+            vf = f'fade=t=in:st=0:d={fade_dur},fade=t=out:st={fo:.3f}:d={fade_dur}'
+            af = f'afade=t=in:st=0:d={fade_dur},afade=t=out:st={fo:.3f}:d={fade_dur}'
+        (
+            ffmpeg
+            .input(str(p))
+            .output(
+                str(fp),
+                vf=vf, af=af,
+                vcodec='libx264', acodec='aac',
+                crf=cfg['transitions']['crf'],
+                preset=cfg['transitions']['preset'],
+                pix_fmt='yuv420p', loglevel='error',
+            )
+            .overwrite_output()
+            .run()
+        )
+        p.unlink()
+        faded_clips.append(fp)
+
+    # ── Concatenate ───────────────────────────────────────────────────────
+    fast_path = short_dir / 'fast_short_loop_video.mp4'
+    if len(faded_clips) == 1:
+        shutil.copy(str(faded_clips[0]), str(fast_path))
+        faded_clips[0].unlink()
+    else:
+        concat_txt = short_dir / '_fast_concat.txt'
+        with open(concat_txt, 'w') as f:
+            for p in faded_clips:
+                f.write(f"file '{p.resolve()}'\n")
+        (
+            ffmpeg
+            .input(str(concat_txt), format='concat', safe=0)
+            .output(str(fast_path), c='copy', loglevel='error')
+            .overwrite_output()
+            .run()
+        )
+        concat_txt.unlink()
+        for p in faded_clips:
+            p.unlink()
+
+    total_dur = _get_duration(fast_path)
+    print(f'\n  Fast short video: {fast_path}  ({total_dur:.1f} s)')
+
+    return fast_path
+
+
     return fast_path
 
 if __name__ == '__main__':
@@ -1022,6 +1260,6 @@ if __name__ == '__main__':
                                     skip_sec=args.skip, device=device)
     print(f'\nDone!  →  {short_path}')
 
-    fast_path = create_fast_short_video(project_dir, cfg,
-                                        skip_sec=args.skip, device=device)
-    print(f'\nDone!  →  {fast_path}')
+    # fast_path = create_fast_short_video_loop(project_dir, cfg,
+    #                                     skip_sec=args.skip, device=device)
+    # print(f'\nDone!  →  {fast_path}')
