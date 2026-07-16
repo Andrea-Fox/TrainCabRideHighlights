@@ -86,7 +86,7 @@ def detect_all(frames: list, cfg: dict, clip_model=None, clip_preprocess=None,
 
 # ── Stationary detector ───────────────────────────────────────────────────
 
-def _detect_stationary(frames: list, cfg: dict) -> list:
+def _detect_stationary_old(frames: list, cfg: dict) -> list:
     """
     Flag frames where the train is stationary using optical flow.
     """
@@ -113,6 +113,33 @@ def _detect_stationary(frames: list, cfg: dict) -> list:
 
     n = sum(r['is_stationary'] for r in frames)
     print(f'  Stationary frames: {n}/{len(frames)}')
+    return frames
+
+def _detect_stationary(frames: list, cfg: dict) -> list:
+    """
+    Estimate speed from optical flow in the lower part of the frame
+    (nearby ground moves fastest) and flag low-speed frames as stationary.
+    """
+    thresh = cfg['detection']['optical_flow_thresh']  # low value now = slow/stopped
+    prev_gray = None
+    for rec in frames:
+        img = cv2.imread(rec['path'], cv2.IMREAD_GRAYSCALE)
+        img = cv2.resize(img, (320, 180))
+        if prev_gray is not None:
+            flow = cv2.calcOpticalFlowFarneback(
+                prev_gray, img, None,
+                pyr_scale=0.5, levels=3, winsize=15,
+                iterations=3, poly_n=5, poly_sigma=1.2, flags=0
+            )
+            mag = np.sqrt(flow[..., 0]**2 + flow[..., 1]**2)
+            speed = mag[120:, :].mean()   # bottom third = ground/track
+        else:
+            speed = 0.0
+        rec['flow'] = rec['speed'] = float(speed)
+        rec['is_stationary'] = speed < thresh
+        prev_gray = img
+    n = sum(r['is_stationary'] for r in frames)
+    print(f'  Stationary/slow frames: {n}/{len(frames)}')
     return frames
 
 
@@ -359,3 +386,164 @@ def _detect_non_scenic(frames: list, cfg: dict, clip_model, clip_preprocess,
     print(f'  Non-scenic frames flagged: {n_total} '
           f'(overexposed: {n_overexposed}, frozen: {n_frozen})')
     return frames
+
+
+# ── Platform detector ─────────────────────────────────────────────────────
+
+PLATFORM_PROMPTS = [
+    'train stopped at a railway station with platform alongside',
+    'railway station canopy or roof seen from a train cab',
+    'train cab view at a station stop with structures close by',
+    'station building and platform edge seen from inside a train',
+]
+NOT_PLATFORM_PROMPTS = [
+    'open railway tracks through countryside with no station',
+    'train moving through fields or forest',
+    'rural scenery with tracks stretching ahead and no buildings',
+    'empty railway line with no platform or station',
+]
+
+
+def _detect_platforms(frames: list, cfg: dict, clip_model, clip_preprocess,
+                      device: str) -> list:
+    """
+    Flag frames where a station platform is visible, using CLIP zero-shot
+    classification. Sets 'has_platform' and 'platform_score' on each frame.
+    """
+    threshold   = cfg['detection'].get('platform_score_threshold', 0.05)
+    all_prompts = PLATFORM_PROMPTS + NOT_PLATFORM_PROMPTS
+    text_tokens = clip.tokenize(all_prompts).to(device)
+
+    with torch.no_grad():
+        text_features = clip_model.encode_text(text_tokens)
+        text_features /= text_features.norm(dim=-1, keepdim=True)
+
+    for rec in frames:
+        img = clip_preprocess(
+            Image.open(rec['path']).convert('RGB')
+        ).unsqueeze(0).to(device)
+
+        with torch.no_grad():
+            img_features = clip_model.encode_image(img)
+            img_features /= img_features.norm(dim=-1, keepdim=True)
+            sims = (img_features @ text_features.T).squeeze(0).cpu().numpy()
+
+        score = float(
+            sims[:len(PLATFORM_PROMPTS)].mean() - sims[len(PLATFORM_PROMPTS):].mean()
+        )
+        rec['platform_score'] = score
+        rec['has_platform']   = score > threshold
+
+    n = sum(r['has_platform'] for r in frames)
+    print(f'  Platform frames detected: {n}/{len(frames)}')
+    return frames
+
+
+def detect_station_stops(frames: list, cfg: dict) -> list:
+    """
+    Detect timestamps (seconds into the video) where the train is stopped at
+    a station, using stationary-frame clusters (optical flow) as the sole
+    criterion.
+
+    Consecutive stationary frames are grouped into clusters; each cluster is
+    treated as one station stop.  Short clusters in the middle of the video
+    are discarded as noise (train briefly stopped to let another train pass
+    on a single-track line, etc.) using station_stop_min_frames.
+
+    Edge cases — first and last cluster:
+      The video may start just as the train departs (only 1-2 stationary
+      frames at the very beginning before motion begins) or end before the
+      train has fully stopped at the final station.  These edge clusters use
+      a lower threshold (station_stop_edge_min_frames, default 1) so they
+      are not thrown away along with genuine noise clusters.
+
+    Assumes _detect_stationary() has already been run on `frames`.
+    Returns a sorted list of float timestamps (seconds).
+    """
+    min_gap_sec     = cfg['detection'].get('station_stop_min_gap_sec',    30.0)
+    min_frames      = cfg['detection'].get('station_stop_min_frames',       3)
+    edge_min_frames = cfg['detection'].get('station_stop_edge_min_frames',  1)
+
+    stationary_frames = [r for r in frames if r.get('is_stationary', False)]
+
+    n_stat = len(stationary_frames)
+    print(f'  Stationary frames: {n_stat}/{len(frames)}')
+
+    if not stationary_frames:
+        print('  No stationary frames found — no station stops detected.')
+        return []
+
+    # Group consecutive stationary frames into clusters
+    groups: list[list[dict]] = []
+    group = [stationary_frames[0]]
+    for frame in stationary_frames[1:]:
+        if frame['timestamp'] - group[-1]['timestamp'] <= min_gap_sec:
+            group.append(frame)
+        else:
+            groups.append(group)
+            group = [frame]
+    groups.append(group)
+
+    # Apply threshold: edges use the lower edge_min_frames
+    timestamps = []
+    n_discarded = 0
+    for i, g in enumerate(groups):
+        is_edge = (i == 0 or i == len(groups) - 1)
+        required = edge_min_frames if is_edge else min_frames
+        if len(g) >= required:
+            timestamps.append((g[0]['timestamp'] + g[-1]['timestamp']) / 2.0)
+        else:
+            n_discarded += 1
+
+    print(f'  Station stops detected: {len(timestamps)} '
+          f'({len(groups)} clusters, {n_discarded} discarded as too short)')
+    for i, t in enumerate(timestamps, 1):
+        m, s = divmod(int(round(t)), 60)
+        print(f'    Stop {i}: ~{m:02d}:{s:02d}')
+    return timestamps
+
+
+def save_station_stops(timestamps: list, project_dir) -> None:
+    """
+    Save the detected station-stop timestamps to
+    <project_dir>/station_stops.json.
+
+    The file contains:
+      'count'     — number of stops detected
+      'stops_sec' — list of floats (seconds into the video)
+    """
+    import json
+    from pathlib import Path
+
+    payload = {
+        'count'    : len(timestamps),
+        'stops_sec': [round(t, 2) for t in sorted(timestamps)],
+    }
+    out = Path(project_dir) / 'station_stops.json'
+    with open(out, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2)
+    print(f'  Station stops saved to: {out}  ({len(timestamps)} stop(s))')
+
+
+def save_platform_scores(frames: list, project_dir) -> None:
+    """
+    Save per-frame platform scores and stationary flags to
+    <project_dir>/platform_scores.json so downstream scripts (plotting,
+    inspection) can reload them without re-running CLIP.
+    """
+    import json
+    from pathlib import Path
+
+    payload = [
+        {
+            'frame_idx'     : r['frame_idx'],
+            'timestamp'     : round(r['timestamp'], 3),
+            'is_stationary' : bool(r.get('is_stationary', False)),
+            'platform_score': round(r['platform_score'], 6),
+        }
+        for r in frames
+    ]
+    out = Path(project_dir) / 'platform_scores.json'
+    with open(out, 'w', encoding='utf-8') as f:
+        json.dump(payload, f, indent=2)
+    print(f'  Platform scores saved to: {out}')

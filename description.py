@@ -15,7 +15,9 @@ All credit for the footage goes to the original creator. This channel is and wil
 
 CHANNEL_PHILOSOPHY = """Train cab ride videos offer a unique and relaxing perspective on rail travel that most passengers never get to experience. However, the most scenic and interesting moments are often hidden inside hour-long videos that not everyone has time to watch. Many people are drawn to this content not for the journey itself, but for the views — the landscapes, the bridges, the dramatic tunnel entries — moments that can be scattered across hours of footage.
 
-This channel was born out of a passion for this type of content and the desire to make it more accessible — bringing together the best moments of each journey so that more people can discover and appreciate the world of train cab rides."""
+This channel was born out of a passion for this type of content and the desire to make it more accessible — bringing together the best moments of each journey so that more people can discover and appreciate the world of train cab rides.
+
+#cabride #train #trainvideos #trainvideo #railway"""
 
 def generate_video_title(origin: str, destination: str,
                           channel_name: str) -> str:
@@ -24,7 +26,7 @@ def generate_video_title(origin: str, destination: str,
     """
     if origin and destination:
         station_line = format_stations_with_flags(origin, destination)
-        return f'{station_line} | Train Cab Ride Highlights | {channel_name}'
+        return f'{station_line} | Train Cab Ride Highlights'
     else:
         return f'Train Cab Ride Highlights | {channel_name}'
     

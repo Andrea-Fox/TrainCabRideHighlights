@@ -500,11 +500,14 @@ def _confirm_country(station_name: str, detected_cc: Optional[str]) -> Optional[
 def _compose_thumbnail(frame_path: str, origin: str, destination: str,
                         output_path: Path,
                         origin_flag: Optional[Image.Image] = None,
-                        dest_flag:   Optional[Image.Image] = None):
+                        dest_flag:   Optional[Image.Image] = None,
+                        duration_min: Optional[int] = None):
     """
     Compose a single thumbnail from a frame image.
     Banners are semi-transparent; flags are placed at the edges of the
     bottom banner if supplied.
+    duration_min, when given, is shown in the top-right badge as
+    "N MINUTES HIGHLIGHTS".
     """
     # Underscores in station names are always displayed as spaces
     origin      = (origin      or '').replace('_', ' ')
@@ -579,7 +582,12 @@ def _compose_thumbnail(frame_path: str, origin: str, destination: str,
     )
 
     # ── Top-right red badge ────────────────────────────────────────────────
-    badge_text = 'CAB RIDE HIGHLIGHTS'
+    # Include the duration ("N MINUTES HIGHLIGHTS") when available, otherwise
+    # fall back to the plain "CAB RIDE HIGHLIGHTS" label.
+    if duration_min:
+        badge_text = f'{duration_min} MINUTES HIGHLIGHTS'
+    else:
+        badge_text = 'CAB RIDE HIGHLIGHTS'
     bbox       = tmp_draw.textbbox((0, 0), badge_text, font=font_badge)
     bw         = bbox[2] - bbox[0]
     bh         = bbox[3] - bbox[1]
@@ -658,7 +666,8 @@ def generate_thumbnails(frames_to_process: list,
                         origin: str = None,
                         destination: str = None,
                         origin_cc: Optional[str] = None,
-                        dest_cc: Optional[str] = None) -> tuple:
+                        dest_cc: Optional[str] = None,
+                        duration_min: Optional[int] = None) -> tuple:
 
     thumbs_dir = project_dir / 'thumbnails'
     thumbs_dir.mkdir(parents=True, exist_ok=True)
@@ -668,6 +677,13 @@ def generate_thumbnails(frames_to_process: list,
         origin, destination = extract_stations(title)
         origin, destination = confirm_stations(origin, destination)
     print(f'  Using: {origin} → {destination}')
+
+    # ── Video duration in minutes (for the badge) ────────────────────────
+    # Derive from the frames if not supplied: the last frame's timestamp is
+    # the video length in seconds. Rounded to the nearest minute.
+    if duration_min is None and frames_to_process:
+        last_ts = max((f.get('timestamp', 0) for f in frames_to_process), default=0)
+        duration_min = int(round(last_ts / 60)) or None
 
     # ── Geocode stations and fetch flags (skip if already confirmed) ────
     print('  Fetching country flags...')
@@ -695,21 +711,47 @@ def generate_thumbnails(frames_to_process: list,
     thumb_avg    = thumbs_dir / 'thumbnail_avg.jpg'
     thumb_beauty = thumbs_dir / 'thumbnail_beauty.jpg'
     _compose_thumbnail(avg_frame['path'],    origin, destination, thumb_avg,
-                       origin_flag, dest_flag)
+                       origin_flag, dest_flag, duration_min)
     _compose_thumbnail(beauty_frame['path'], origin, destination, thumb_beauty,
-                       origin_flag, dest_flag)
+                       origin_flag, dest_flag, duration_min)
 
     top4_paths = []
     for i, frame in enumerate(top4_frames, 1):
         path = thumbs_dir / f'thumbnail_{i}.jpg'
         _compose_thumbnail(frame['path'], origin, destination, path,
-                           origin_flag, dest_flag)
+                           origin_flag, dest_flag, duration_min)
         top4_paths.append(path)
 
     all_thumbs = [thumb_avg, thumb_beauty] + top4_paths
     return *all_thumbs, origin, destination
 
 # ── Standalone mode ───────────────────────────────────────────────────────
+
+def reel_duration_min(project_dir: Path) -> Optional[int]:
+    """
+    Auto-detect the highlight reel's duration in minutes (rounded) by probing
+    the reel file in <project>/videos/. Prefers *_with_bar.mp4, then
+    *reel*/*highlight*. Returns None if no reel can be found/probed.
+    """
+    import subprocess
+    videos_dir = project_dir / 'videos'
+    if not videos_dir.exists():
+        return None
+    candidates = (sorted(videos_dir.glob('*_with_bar.mp4'))
+                  + sorted(videos_dir.glob('*reel*.mp4'))
+                  + sorted(videos_dir.glob('*highlight*.mp4')))
+    for path in candidates:
+        try:
+            out = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', str(path)],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            return int(round(float(out) / 60))
+        except Exception:
+            continue
+    return None
+
 
 if __name__ == '__main__':
     import argparse
@@ -724,9 +766,36 @@ if __name__ == '__main__':
                         help='Path to project folder')
     parser.add_argument('--title',   required=True,
                         help='Original video title')
+    parser.add_argument('--reel', default=None,
+                        help='Path to the highlight reel, to read its duration for '
+                             'the thumbnail badge (default: auto-detect in videos/).')
+    parser.add_argument('--duration-min', type=int, default=None,
+                        help='Override the badge duration in minutes (default: '
+                             'auto-detected from the reel).')
     args = parser.parse_args()
 
     project_dir = Path(args.project)
+
+    # Reel duration for badge: explicit --duration-min > --reel file > auto-detect.
+    duration_min = args.duration_min
+    if duration_min is None and args.reel:
+        import subprocess
+        try:
+            out = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', args.reel],
+                capture_output=True, text=True, check=True,
+            ).stdout.strip()
+            duration_min = int(round(float(out) / 60))
+        except Exception as e:
+            print(f'  Could not probe --reel: {e}')
+    if duration_min is None:
+        duration_min = reel_duration_min(project_dir)
+    if duration_min is not None:
+        print(f'  Badge duration: {duration_min} min')
+    else:
+        print('  No reel found — badge will derive duration from frames (full video).')
+
     device      = 'cuda' if torch.cuda.is_available() else 'cpu'
     print(f'Using device: {device}')
 
@@ -754,8 +823,6 @@ if __name__ == '__main__':
             f'No embeddings found at {emb_path}. Run the full pipeline first.'
         )
 
-    # embedding_matrix = np.load(str(emb_path))
-
     embedding_matrix = np.load(str(emb_path))
     print(f'Loaded {len(frames)} frames and embeddings {embedding_matrix.shape}')
 
@@ -770,6 +837,7 @@ if __name__ == '__main__':
         frames, embedding_matrix, args.title, project_dir,
         clip_model=clip_model,
         clip_preprocess=clip_preprocess,
-        device=device
+        device=device,
+        duration_min=duration_min,
     )
     print(f'\nThumbnails created!')

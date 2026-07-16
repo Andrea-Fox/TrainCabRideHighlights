@@ -340,10 +340,12 @@ def create_preview_intro(video_path: Path, frames_to_process: list,
 def extract_clips(video_path: Path, highlights: list, boundaries: list,
                   map_start: float, map_end: float, journey_start: float,
                   output_dir: Path, cfg: dict,
-                  frames_to_process: list = None) -> list:
+                  frames_to_process: list = None,
+                  route_map_intro_path: Path = None) -> tuple:
     """
     Extract intro (map), highlight clips, and arrival segment.
-    Returns list of clip paths.
+    Returns (clip_paths, n_prefix_clips) where n_prefix_clips is the number
+    of clips prepended before the highlight clips (preview intro + map intro).
     """
     clips_dir        = output_dir / 'clips'
     clips_dir.mkdir(parents=True, exist_ok=True)
@@ -352,7 +354,7 @@ def extract_clips(video_path: Path, highlights: list, boundaries: list,
     video_duration   = _get_duration(video_path)
     arrival_start    = video_duration - arrival_duration
     clip_paths       = []
-
+    n_prefix_clips   = 0
 
     # ── Preview intro ─────────────────────────────────────────────────────────
     if frames_to_process is not None:
@@ -360,6 +362,13 @@ def extract_clips(video_path: Path, highlights: list, boundaries: list,
             video_path, frames_to_process, output_dir, cfg
         )
         clip_paths.append(preview_path)
+        n_prefix_clips += 1
+
+    # ── Animated route map intro ──────────────────────────────────────────────
+    if route_map_intro_path is not None and route_map_intro_path.exists():
+        clip_paths.append(route_map_intro_path)
+        n_prefix_clips += 1
+        print(f'  Route map intro: {route_map_intro_path}')
 
     # ── Map intro ──────────────────────────────────────────────────
     intro_path  = clips_dir / 'intro.mp4'
@@ -375,6 +384,7 @@ def extract_clips(video_path: Path, highlights: list, boundaries: list,
             .run()
         )
         clip_paths.append(intro_path)
+        n_prefix_clips += 1
         print(f'  Intro: {intro_start:.0f}s → {map_end:.0f}s '
               f'({intro_dur:.0f}s)')
         
@@ -455,7 +465,7 @@ def extract_clips(video_path: Path, highlights: list, boundaries: list,
     print(f'  Arrival: {arrival_start:.0f}s → {arrival_end:.0f}s '
           f'({arrival_end - arrival_start:.1f}s)')
 
-    return clip_paths
+    return clip_paths, n_prefix_clips, arrival_start
 
 def add_transitions(clip_paths: list, output_dir: Path, cfg: dict) -> list:
     """
@@ -476,18 +486,18 @@ def add_transitions(clip_paths: list, output_dir: Path, cfg: dict) -> list:
     print(f'  Adding transitions to {n_total} clips...')
 
     for i, p in enumerate(clip_paths):
-        t0           = time.time()
-        clip_dur     = _get_duration(p)
-        fade_out_st  = clip_dur - fade_dur
-        out_path     = faded_dir / f'faded_{p.name}'
-            
+        t0          = time.time()
+        clip_dur    = _get_duration(p)
+        fade_out_st = clip_dur - fade_dur
+        out_path    = faded_dir / f'faded_{p.name}'
+
         video_transition = cfg['transitions'].get('video_transition', 'fade')
-        # For each clip
+
         if video_transition == 'xfade':
-            vf = None  # handle xfade separately between clips
+            vf = None
         else:
             vf = (f'fade=t=in:st=0:d={fade_dur},'
-                f'fade=t=out:st={fade_out_st:.3f}:d={fade_dur}')
+                  f'fade=t=out:st={fade_out_st:.3f}:d={fade_dur}')
 
         (
             ffmpeg

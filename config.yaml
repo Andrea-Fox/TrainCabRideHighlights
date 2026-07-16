@@ -22,6 +22,10 @@ detection:
   non_scenic_score_threshold: 0.05  # CLIP score above which a frame is non-scenic
   overexposed_brightness: 220       # mean brightness above this → overexposed/blank
   frozen_frame_diff_thresh: 2.0     # mean absolute pixel diff below this → frozen feed
+  platform_score_threshold: -0.02   # CLIP score above which a frame shows a platform
+  station_stop_min_frames: 3        # min stationary frames in a cluster to count as a stop
+  station_stop_edge_min_frames: 1   # lower threshold for first/last cluster (partial stop at video edge)
+  station_stop_min_gap_sec: 30.0    # time gap (s) that splits two separate stops
 
 # ── Embeddings ──────────────────────────────────────────────────────────
 embeddings:
@@ -62,6 +66,7 @@ highlights:
 # ── Transitions ─────────────────────────────────────────────────────────
 transitions:
   fade_duration_sec: 0.5
+  shorts_fade_duration_sec: 0.15  # used by Shorts — much snappier
   crf: 18
   preset: "fast"
   intro_transition: "xfade"   # "xfade" for smooth crossfade, "fade" for black screen
@@ -70,3 +75,9 @@ transitions:
 # ── Arrival segment ──────────────────────────────────────────────────────
 arrival:
   duration_sec: 60
+# ── Route lookup ─────────────────────────────────────────────────────────────
+route:
+  reliability_max_ratio: 1.5  # abort station data if route duration / video duration > this
+  use_gap_matching: false     # match stops by travel-time gaps instead of absolute offsets;
+                              # more robust when dwell times are cut, but requires
+                              # arrival_sec/departure_sec from the timetable (/trip lookup)
