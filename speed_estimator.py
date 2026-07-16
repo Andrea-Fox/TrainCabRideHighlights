@@ -32,14 +32,16 @@ import matplotlib.pyplot as plt
 
 FRAME_INTERVAL_SEC = 3
 DARK_THRESH        = 45    # below = tunnel/dark, flow unreliable
-SMOOTH_WIN         = 5     # rolling-median window (frames)
+SMOOTH_WIN         = 2     # rolling-median window (frames)
 
 
-def _load_frames(project_dir: Path) -> list[dict]:
+def _load_frames(project_dir: Path, skip_sec: float = 0.0) -> list[dict]:
+    """Frame i corresponds to skip_sec + i*FRAME_INTERVAL_SEC in the source
+    video (frames are extracted AFTER skipping the first skip_sec seconds)."""
     files = sorted(glob.glob(str(project_dir / 'frames' / 'frame_*.jpg')))
     if not files:
         raise SystemExit(f'No frames in {project_dir / "frames"}')
-    return [{'idx': i, 't': i * FRAME_INTERVAL_SEC, 'path': p}
+    return [{'idx': i, 't': skip_sec + i * FRAME_INTERVAL_SEC, 'path': p}
             for i, p in enumerate(files)]
 
 
@@ -136,6 +138,69 @@ def _detect_stops(frames: list[dict]) -> list[dict]:
     return stops
 
 
+PLATFORM_SCENES       = {'train_station/platform'}
+PLATFORM_SCORE_THRESH = 0.40
+PLATFORM_WINDOW_SEC   = 30   # check frames within this window around a stop
+DARK_FRAME_SKIP       = 45   # skip frames darker than this in the platform check
+
+
+def _classify_stops_with_platform(frames: list[dict], stops: list[dict]) -> None:
+    """
+    For each detected stop, run Places365 on the (non-dark) frames within
+    PLATFORM_WINDOW_SEC of the stop and mark it as a station if any frame's
+    platform score exceeds the threshold. Distinguishes station stops from
+    signal/red-light stops on open track.
+    Adds 'is_station' and 'platform_score' to each stop dict.
+    """
+    if not stops:
+        return
+    import torch
+    from torchvision import transforms as T
+    from torchvision.models import resnet18
+    from PIL import Image
+    import urllib.request
+
+    device = 'cuda' if torch.cuda.is_available() else 'cpu'
+    cache = Path.home() / '.cache' / 'places365'
+    cache.mkdir(parents=True, exist_ok=True)
+    weights = cache / 'resnet18_places365.pth.tar'
+    labels_f = cache / 'categories_places365.txt'
+    if not weights.exists():
+        print('  Downloading Places365 weights (~45 MB)...')
+        urllib.request.urlretrieve(
+            'http://places2.csail.mit.edu/models_places365/resnet18_places365.pth.tar',
+            weights)
+    if not labels_f.exists():
+        urllib.request.urlretrieve(
+            'https://raw.githubusercontent.com/csailvision/places365/master/categories_places365.txt',
+            labels_f)
+
+    classes = [ln.strip().split(' ')[0][3:] for ln in labels_f.read_text().splitlines()]
+    plat_idx = [i for i, c in enumerate(classes) if c in PLATFORM_SCENES]
+
+    model = resnet18(num_classes=365)
+    ckpt = torch.load(weights, map_location='cpu')
+    model.load_state_dict({k.replace('module.', ''): v
+                           for k, v in ckpt['state_dict'].items()})
+    model.eval().to(device)
+    tf = T.Compose([T.Resize((224, 224)), T.ToTensor(),
+                    T.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])])
+
+    print(f'  Checking {len(stops)} stop(s) for platforms...')
+    for s in stops:
+        window = [r for r in frames
+                  if abs(r['t'] - s['center_sec']) <= PLATFORM_WINDOW_SEC
+                  and r.get('brightness', 255) >= DARK_FRAME_SKIP]
+        best = 0.0
+        for rec in window:
+            img = tf(Image.open(rec['path']).convert('RGB')).unsqueeze(0).to(device)
+            with torch.no_grad():
+                probs = model(img).softmax(dim=-1).squeeze(0).cpu().numpy()
+            best = max(best, float(probs[plat_idx].sum()))
+        s['platform_score'] = best
+        s['is_station'] = best >= PLATFORM_SCORE_THRESH
+
+
 def _save(frames: list[dict], stops: list[dict], project_dir: Path) -> None:
     out_json = project_dir / 'speed_estimate.json'
     payload = {
@@ -148,7 +213,9 @@ def _save(frames: list[dict], stops: list[dict], project_dir: Path) -> None:
     print(f'  Detected {len(stops)} stop(s):')
     for i, s in enumerate(stops, 1):
         m, sec = divmod(int(s['center_sec']), 60)
-        print(f'    {i}. ~{m:02d}:{sec:02d}  (min speed {s["min_speed"]:.2f})')
+        kind = 'STATION' if s.get('is_station') else 'signal/other'
+        print(f'    {i}. ~{m:02d}:{sec:02d}  (min speed {s["min_speed"]:.2f}, '
+              f'platform {s.get("platform_score", 0):.2f} -> {kind})')
 
     t = np.array([r['t'] / 60 for r in frames])
     v = np.array([r['speed_rel'] for r in frames])
@@ -158,11 +225,16 @@ def _save(frames: list[dict], stops: list[dict], project_dir: Path) -> None:
     ax.plot(t, v, lw=0.9, color='steelblue', label='Relative speed')
     ax.fill_between(t, 0, 1, where=dark, color='gray', alpha=0.25,
                     label='Dark (interpolated)')
+    seen_labels = set()
     for i, s in enumerate(stops, 1):
-        ax.axvspan(s['start_sec'] / 60, s['end_sec'] / 60, color='red',
-                   alpha=0.20, label='Detected stop' if i == 1 else None)
+        is_stn = s.get('is_station', False)
+        color = 'green' if is_stn else 'red'
+        lbl = 'Station stop' if is_stn else 'Other stop'
+        ax.axvspan(s['start_sec'] / 60, s['end_sec'] / 60, color=color,
+                   alpha=0.20, label=None if lbl in seen_labels else lbl)
+        seen_labels.add(lbl)
         ax.text(s['center_sec'] / 60, 1.0, f'{i}', ha='center', va='bottom',
-                fontsize=8, color='darkred')
+                fontsize=8, color=color)
     ax.set_xlabel('Time (min)')
     ax.set_ylabel('Speed (relative, 0–1)')
     ax.set_ylim(0, 1.02)
@@ -174,16 +246,42 @@ def _save(frames: list[dict], stops: list[dict], project_dir: Path) -> None:
     print(f'  Saved: {out_png}')
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description='Estimate relative train speed from frames.')
-    ap.add_argument('--project', '-p', required=True)
-    args = ap.parse_args()
+def detect_station_stop_timestamps(project_dir: Path,
+                                   require_platform: bool = True,
+                                   skip_sec: float = 0.0) -> list[float]:
+    """
+    Public API: run the full speed-based stop detection on a project and
+    return the center timestamps (seconds) of detected stops, for feeding
+    into station_detector.detect_stations(precomputed_stop_timestamps=...).
 
-    project_dir = Path(args.project).expanduser().resolve()
-    frames = _load_frames(project_dir)
+    require_platform=True keeps only stops classified as stations by the
+    Places365 platform check (drops signal/red-light stops on open track).
+    """
+    frames = _load_frames(project_dir, skip_sec=skip_sec)
     _raw_flow_speed(frames)
     _clean_and_normalise(frames)
     stops = _detect_stops(frames)
+    _classify_stops_with_platform(frames, stops)
+    if require_platform:
+        stops = [s for s in stops if s.get('is_station')]
+    return [s['center_sec'] for s in stops]
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description='Estimate relative train speed from frames.')
+    ap.add_argument('--project', '-p', required=True)
+    ap.add_argument('--skip', type=float, default=0.0,
+                    help='Seconds skipped at the start of the video during '
+                         'frame extraction (same value as main.py --skip); '
+                         'offsets all timestamps so they match the source video.')
+    args = ap.parse_args()
+
+    project_dir = Path(args.project).expanduser().resolve()
+    frames = _load_frames(project_dir, skip_sec=args.skip)
+    _raw_flow_speed(frames)
+    _clean_and_normalise(frames)
+    stops = _detect_stops(frames)
+    _classify_stops_with_platform(frames, stops)
     _save(frames, stops, project_dir)
 
 

@@ -344,33 +344,23 @@ def main():
     frames, journey_start, map_start, map_end = detect_all(
         frames, cfg, clip_model, clip_preprocess, device
     )
-    # ── Step 6: Detect station stops from video ───────────────────────────
+    # ── Step 6: Build station timeline (speed-based stop detection) ────────
     if args.progress_bar == 'yes' and not args.thumbnails_only:
-        from detector import detect_station_stops, save_station_stops, save_platform_scores
-        station_stops_path   = project_dir / 'station_stops.json'
-        platform_scores_path = project_dir / 'platform_scores.json'
-        if station_stops_path.exists():
-            import json as _stops_json
-            _stops_data = _stops_json.loads(station_stops_path.read_text())
-            detected_stop_timestamps = _stops_data.get('stops_sec', [])
-            print(f'\n[6/11] Station stops already detected — '
-                  f'loaded {len(detected_stop_timestamps)} stop(s) from station_stops.json')
-        else:
-            print('\n[6/11] Detecting station stops from stationary clusters...')
-            detected_stop_timestamps = detect_station_stops(frames, cfg)
-            save_station_stops(detected_stop_timestamps, project_dir)
-
-        # ── Step 2c: Build station timeline using pre-computed stops ─────────
+        # The station-stop detector (optical flow + Places365) is run and
+        # cached inside detect_stations (project_dir/speed_stops.json), so it
+        # executes once per project and is recycled on every later run. The
+        # finished timeline itself is the outer cache: if station_timeline.json
+        # already exists we skip detection + matching entirely.
         if not station_dicts:
             print('\n[6/11] Skipping station-timeline — no station data available.')
         elif timeline_path.exists():
-            print('\n[6/11] Station timeline already exists — loading station_timeline.json')
+            print('\n[6/11] Station timeline already exists — reusing station_timeline.json')
         else:
-            print('\n[6/11] Building station timeline...')
+            print('\n[6/11] Building station timeline (speed-based stop detection)...')
             timeline_result, stops = detect_stations(
                 frames, station_dicts, video_duration,
-                precomputed_stop_timestamps=detected_stop_timestamps,
                 use_gap_matching=args.gap_matching or cfg.get('route', {}).get('use_gap_matching', False),
+                project_dir=project_dir,
             )
             save_timeline(timeline_result, stops, origin, destination, project_dir)
 
@@ -470,49 +460,105 @@ def main():
         else:
             print('  No existing reel found — thumbnail will derive duration from frames.')
     else:
-        # ── Step 9: Select highlights ────────────────────────────────────────
-        print('\n[9/11] Selecting highlights...')
+        import json as _reel_json
 
-        highlights, durations, boundaries = select_highlights(
-            frames_to_process, frames,
-            embedding_matrix_journey, cfg,
-            journey_start=journey_start
-        )
+        # The plain (no-bar) reel and the few in-memory values the progress
+        # bar needs (per-clip boundaries, prefix count, arrival start, the
+        # faded-clip list) are persisted together to reel_build.json after a
+        # full build. On a later run — e.g. one that only wants the progress
+        # bar added — we reuse the existing reel and this metadata instead of
+        # re-selecting highlights and re-encoding every clip from scratch.
+        reel_path       = project_dir / f'{project_dir.name}.mp4'
+        reel_build_path = project_dir / 'reel_build.json'
 
-        # ── Step 10: Edit and export ──────────────────────────────────────────
-        print('\n[10/11] Extracting clips...')
-        clip_paths, n_prefix_clips, arrival_src_start = extract_clips(
-            video_path, highlights, boundaries,
-            map_start, map_end, journey_start,
-            project_dir, cfg,
-            frames_to_process=frames_to_process,  # needed for preview
-            route_map_intro_path=route_map_intro_clip_path,
-        )
+        clip_paths_faded  = None
+        boundaries        = None
+        n_prefix_clips    = 0
+        arrival_src_start = None
 
-        print('\nAdding transitions...')
-        clip_paths_faded = add_transitions(clip_paths, project_dir, cfg)
+        reuse_reel = False
+        if reel_path.exists() and reel_build_path.exists():
+            try:
+                _meta = _reel_json.loads(reel_build_path.read_text())
+                clip_paths_faded  = [Path(p) for p in _meta['clip_paths_faded']]
+                boundaries        = [tuple(b) for b in _meta['boundaries']]
+                n_prefix_clips    = _meta['n_prefix_clips']
+                arrival_src_start = _meta['arrival_src_start']
+                # Only reuse if every faded clip the bar step needs is present.
+                if all(p.exists() for p in clip_paths_faded):
+                    reuse_reel = True
+                else:
+                    print('  reel_build.json present but some faded clips are '
+                          'missing — rebuilding the reel from scratch.')
+            except Exception as _e:
+                print(f'  Could not read reel_build.json ({_e}) — rebuilding reel.')
 
-        print('\nConcatenating final reel...')
-        reel_path = concatenate(clip_paths_faded, project_dir)
+        if reuse_reel:
+            print('\n[9-10/11] Highlight reel already built — reusing '
+                  f'{reel_path.name} and its cached clip metadata; skipping '
+                  'highlight selection and clip editing.')
+            probe = __import__('ffmpeg').probe(str(reel_path))
+            reel_duration = float(probe['format']['duration'])
+            reel_duration_min = int(round(reel_duration / 60))
+            print(f'  Reel duration     : {reel_duration/60:.1f} min')
+        else:
+            # ── Step 9: Select highlights ────────────────────────────────────
+            print('\n[9/11] Selecting highlights...')
 
-        print(f'\n✓ Done! Highlight reel saved to: {reel_path}')
-        print(f'  Original duration : {video_duration/60:.1f} min')
-        probe = __import__('ffmpeg').probe(str(reel_path))
-        reel_duration = float(probe['format']['duration'])
-        reel_duration_min = int(round(reel_duration / 60))
-        print(f'  Reel duration     : {reel_duration/60:.1f} min')
-        print(f'  Compression ratio : {video_duration/reel_duration:.1f}x')
+            highlights, durations, boundaries = select_highlights(
+                frames_to_process, frames,
+                embedding_matrix_journey, cfg,
+                journey_start=journey_start
+            )
+
+            # ── Step 10: Edit and export ──────────────────────────────────────
+            print('\n[10/11] Extracting clips...')
+            clip_paths, n_prefix_clips, arrival_src_start = extract_clips(
+                video_path, highlights, boundaries,
+                map_start, map_end, journey_start,
+                project_dir, cfg,
+                frames_to_process=frames_to_process,  # needed for preview
+                route_map_intro_path=route_map_intro_clip_path,
+            )
+
+            print('\nAdding transitions...')
+            clip_paths_faded = add_transitions(clip_paths, project_dir, cfg)
+
+            print('\nConcatenating final reel...')
+            reel_path = concatenate(clip_paths_faded, project_dir)
+
+            print(f'\n✓ Done! Highlight reel saved to: {reel_path}')
+            print(f'  Original duration : {video_duration/60:.1f} min')
+            probe = __import__('ffmpeg').probe(str(reel_path))
+            reel_duration = float(probe['format']['duration'])
+            reel_duration_min = int(round(reel_duration / 60))
+            print(f'  Reel duration     : {reel_duration/60:.1f} min')
+            print(f'  Compression ratio : {video_duration/reel_duration:.1f}x')
+
+            # Persist the metadata the progress-bar step needs so a later run
+            # can add the bar without redoing steps 9–10.
+            reel_build_path.write_text(_reel_json.dumps({
+                'reel_path'         : str(reel_path),
+                'boundaries'        : [list(b) for b in boundaries],
+                'n_prefix_clips'    : n_prefix_clips,
+                'arrival_src_start' : arrival_src_start,
+                'clip_paths_faded'  : [str(p.resolve()) for p in clip_paths_faded],
+            }, indent=1))
+            print(f'  Reel build metadata saved to {reel_build_path}')
 
         # ── Step 10b: Route progress bar on highlight reel (optional) ─────────
         if args.progress_bar == 'yes':
             timeline_path = project_dir / 'station_timeline.json'
-            if timeline_path.exists():
+            bar_out       = project_dir / 'videos' / (reel_path.stem + '_with_bar.mp4')
+            if bar_out.exists():
+                print(f'\n[10b/11] Progress-bar reel already exists — reusing '
+                      f'{bar_out.name}.')
+            elif timeline_path.exists():
                 print('\n[10b/11] Adding route progress bar to highlight reel...')
                 try:
                     from station_detector import load_timeline
                     from progress_bar import add_bar_to_reel
                     _tl_data  = load_timeline(project_dir)
-                    bar_out   = project_dir / 'videos' / (reel_path.stem + '_with_bar.mp4')
                     add_bar_to_reel(
                         reel_path            = reel_path,
                         out_path             = bar_out,
@@ -528,6 +574,8 @@ def main():
                     )
                 except Exception as _e:
                     print(f'  Progress bar failed (non-fatal): {_e}')
+            else:
+                print('\n[10b/11] No station_timeline.json — skipping progress bar.')
 
     # ── Step 11: Thumbnails ───────────────────────────────────────────────────────────
     print('\n[11/11] Generating thumbnails...')    

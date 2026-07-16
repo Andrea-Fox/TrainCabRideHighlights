@@ -4,7 +4,11 @@ station_detector.py — map each route station to a timestamp in the video
 
 Strategy
 --------
-1. Detect stop events using optical flow (train is stationary).
+1. Detect stops from the speed dip curve computed in speed_estimator.py
+   (optical-flow-based relative speed, dips classified as real stations via
+   a Places365 platform check) — this is the primary and most reliable stop
+   source; stationary-frame clustering and pre-computed timestamps are only
+   used as fallbacks if it's unavailable.
 2. Compute each station's EXPECTED time in the video. Preference order:
      a. expected_video_offset_sec, if present on the station dict — this is
         real schedule-derived timing from route_transit.py's matched trip
@@ -14,17 +18,21 @@ Strategy
      b. scheduled_min — a coarser fraction-of-journey figure (either from
         older route_stations.py output, or a uniform-spacing fallback).
      c. Haversine distance fractions, as a last resort.
-3. Match each detected stop to the station whose expected time is closest,
-   in route order (a stop can't match an earlier station than the previous
-   stop matched) — this handles routes where many small stations are passed
-   through without stopping.
-4. Only accept a match as a RELIABLE anchor if it's within
-   RELIABLE_MATCH_TOLERANCE_SEC (default 60s) of the expected time. Anything
-   looser is discarded rather than trusted — better to interpolate a station
-   than to pin it to a shaky match.
-5. Interpolate timestamps for all unmatched/unreliable stations between the
-   confirmed reliable anchors.
-6. Report any mismatch so the user can tune thresholds.
+3. Align detected stops to stations with a dynamic-programming sequence
+   alignment (see _dp_align_stops_to_stations) rather than a greedy
+   nearest-with-cutoff search: every stop can MATCH the next station (cost =
+   |detected − expected|), or either side can be SKIPPED (a stop skip costs
+   less for a low-confidence detection — see _stop_confidence — a station
+   skip means the train passed through or drifted too far to place
+   confidently). Considering all stops/stations jointly like this lets a
+   whole run of stops match even when every individual diff is a few
+   minutes off (e.g. after a schedule/dwell-cut drift), as long as it's
+   cheaper than the skip alternative — a single fixed absolute-time cutoff
+   would otherwise reject every one of them.
+4. Every DP match becomes a timeline anchor directly (using the stop's own
+   detected time) — interpolate timestamps for all unmatched stations
+   between the nearest anchors on each side.
+5. Report any mismatch so the user can tune thresholds.
 
 Usage
 -----
@@ -40,6 +48,11 @@ import numpy as np
 from pathlib import Path
 from typing import Optional
 
+try:
+    from speed_estimator import PLATFORM_SCORE_THRESH
+except Exception:
+    PLATFORM_SCORE_THRESH = 0.40   # keep in sync with speed_estimator.py's default
+
 
 # ── Tuneable parameters ───────────────────────────────────────────────────────
 
@@ -51,12 +64,10 @@ MERGE_GAP_SEC       = 60    # merge two stop-clusters if gap < this
 IGNORE_START_SEC    = 0     # ignore stops near video start (intro)
 IGNORE_END_SEC      = 0     # ignore stops near video end (outro)
 
-# A stop only counts as a RELIABLE anchor — trustworthy enough to pin the
-# timeline on and interpolate everything else from — if it's within this
-# many seconds of the station's expected time. Tightened from the old
-# generous 300s default now that expected times can come from a real
-# matched timetable (route_transit.py) rather than a coarse linear
-# fraction-of-duration estimate, so a close match actually means something.
+# Floor for the DP alignment's skip cost (see _match_stops_to_stations /
+# SKIP_COST_GAP_FRACTION): a stop-to-station match cheaper than this is
+# always preferred over leaving either side unmatched, regardless of how
+# small the route's own average inter-station gap is.
 RELIABLE_MATCH_TOLERANCE_SEC = 60
 
 
@@ -296,30 +307,144 @@ def _expected_offsets_sec(
     return [f * video_duration_sec for f in fracs], 'distance'
 
 
-# ── Stop → station matching ───────────────────────────────────────────────────
+# ── Stop → station matching (DP-based sequence alignment) ────────────────────
 
-def _timetable_travel_gaps(station_dicts: list[dict]) -> list[Optional[float]]:
+SKIP_COST_GAP_FRACTION = 0.6
+# Skip cost (paid for either an unmatched stop or an unmatched station) is
+# max(match_tolerance_sec, average inter-station gap * this fraction) — see
+# _match_stops_to_stations. Scaling with the route's own average gap keeps
+# the alignment meaningful across routes of very different lengths/stop
+# densities, while match_tolerance_sec acts as a floor for short/dense routes.
+
+CONF_MIN = 0.5
+CONF_MAX = 2.0
+
+
+def _stop_confidence(stop: dict) -> float:
     """
-    Return a list of length len(station_dicts) where entry i is the scheduled
-    travel time (seconds) from station i-1 to station i, computed as:
-
-        arrival_sec[i] - departure_sec[i-1]
-
-    using the per-station timestamps stored by route_transit._leg_stops (via
-    the /trip full calling-pattern lookup).  Entry 0 is always None (no
-    previous station).  Any station pair where either timestamp is missing
-    gets None — the gap-matching code falls back to the expected-offset
-    difference for those pairs.
+    How much to trust that a detected stop is a real station, from the
+    speed-dip depth and Places365 platform score computed in
+    speed_estimator.py. Scales that stop's skip cost in the DP alignment: a
+    deep dip with a strong platform match is expensive to leave unmatched
+    (almost certainly a real station the timetable estimate missed or
+    drifted on), while a stop that barely cleared the station-classification
+    threshold is cheap to drop as a false positive if no station lines up.
+    Missing/unavailable fields (e.g. stops came from a fallback detector)
+    default to neutral confidence (1.0).
     """
-    gaps: list[Optional[float]] = [None]
-    for i in range(1, len(station_dicts)):
-        prev_dep = station_dicts[i - 1].get('departure_sec')
-        curr_arr = station_dicts[i].get('arrival_sec')
-        if prev_dep is not None and curr_arr is not None:
-            gaps.append(max(0.0, curr_arr - prev_dep))
+    factors = []
+    plat = stop.get('platform_score')
+    if plat is not None and PLATFORM_SCORE_THRESH:
+        factors.append(plat / PLATFORM_SCORE_THRESH)
+    depth = stop.get('min_speed')
+    if depth is not None:
+        factors.append(1.0 - depth)  # deeper dip (lower min_speed) -> higher confidence
+    if not factors:
+        return 1.0
+    return min(CONF_MAX, max(CONF_MIN, sum(factors) / len(factors)))
+
+
+def _dp_align_stops_to_stations(
+    stop_times: list[float],
+    expected: list[Optional[float]],
+    matchable: list[bool],
+    stop_skip_costs: list[float],
+    station_skip_cost: float,
+) -> dict[int, int]:
+    """
+    Order-preserving (monotonic) alignment between detected stops and
+    stations, minimizing total cost via dynamic programming — a sequence
+    alignment (a la Needleman-Wunsch), not a greedy nearest-with-cutoff
+    search. At each step, the next stop can either:
+      - MATCH the next station (cost = |detected time - expected time|), or
+      - be SKIPPED (a false positive / signal hold - cost = its own entry in
+        stop_skip_costs), or
+      - the next STATION can be left with no stop (train passed through, or
+        no nearby detection - cost = station_skip_cost).
+
+    Returns {stop_index: station_index}.
+    """
+    n_stops, n_stations = len(stop_times), len(expected)
+    dp   = [[0.0] * (n_stations + 1) for _ in range(n_stops + 1)]
+    move = [[''] * (n_stations + 1) for _ in range(n_stops + 1)]
+
+    for i in range(1, n_stops + 1):
+        dp[i][0] = dp[i - 1][0] + stop_skip_costs[i - 1]
+        move[i][0] = 'stop'
+    for j in range(1, n_stations + 1):
+        dp[0][j] = dp[0][j - 1] + station_skip_cost
+        move[0][j] = 'station'
+
+    for i in range(1, n_stops + 1):
+        for j in range(1, n_stations + 1):
+            best, best_move = dp[i - 1][j] + stop_skip_costs[i - 1], 'stop'
+            cand = dp[i][j - 1] + station_skip_cost
+            if cand < best:
+                best, best_move = cand, 'station'
+            if matchable[j - 1] and expected[j - 1] is not None:
+                cand = dp[i - 1][j - 1] + abs(stop_times[i - 1] - expected[j - 1])
+                if cand < best:
+                    best, best_move = cand, 'match'
+            dp[i][j], move[i][j] = best, best_move
+
+    assignments: dict[int, int] = {}
+    i, j = n_stops, n_stations
+    while i > 0 or j > 0:
+        m = move[i][j]
+        if m == 'match':
+            assignments[i - 1] = j - 1
+            i, j = i - 1, j - 1
+        elif m == 'stop':
+            i -= 1
         else:
-            gaps.append(None)
-    return gaps
+            j -= 1
+    return assignments
+
+
+def _reanchor_expected(
+    expected: list[Optional[float]],
+    assignments: dict[int, int],
+    stop_times: list[float],
+) -> list[Optional[float]]:
+    """
+    Correct 'expected' offsets using a first-pass alignment's own matches as
+    ground truth: at each matched station the residual (detected time -
+    expected time) is exact; residuals for stations between two matches are
+    linearly interpolated, and stations outside the outermost matches reuse
+    the nearest one's residual. Re-running the DP against these corrected
+    offsets (see use_gap_matching in _match_stops_to_stations) is what makes
+    matching robust to a systematic drift - e.g. a dwell cut shifting every
+    later station's absolute expected time by roughly the same amount - the
+    piecewise correction absorbs that drift so the second pass compares
+    against realistic times instead of the raw schedule estimate.
+    """
+    anchors = sorted(
+        (
+            (stn_i, stop_times[stop_i] - expected[stn_i])
+            for stop_i, stn_i in assignments.items() if expected[stn_i] is not None
+        ),
+        key=lambda a: a[0],
+    )
+    if not anchors:
+        return expected
+
+    corrected = list(expected)
+    for j, e in enumerate(expected):
+        if e is None:
+            continue
+        prev = max((a for a in anchors if a[0] <= j), key=lambda a: a[0], default=None)
+        nxt  = min((a for a in anchors if a[0] >= j), key=lambda a: a[0], default=None)
+        if prev and nxt and prev[0] != nxt[0]:
+            frac = (j - prev[0]) / (nxt[0] - prev[0])
+            residual = prev[1] + frac * (nxt[1] - prev[1])
+        elif prev:
+            residual = prev[1]
+        elif nxt:
+            residual = nxt[1]
+        else:
+            residual = 0.0
+        corrected[j] = e + residual
+    return corrected
 
 
 def _match_stops_to_stations(
@@ -330,87 +455,49 @@ def _match_stops_to_stations(
     use_gap_matching: bool = False,
 ) -> tuple[dict[int, int], list[float], str]:
     """
-    Match each stop to a station using each station's expected time (see
-    _expected_offsets_sec — prefers real schedule-derived timing when
-    available, over cruder fraction-based estimates).
+    Match detected stops to stations via DP sequence alignment (see
+    _dp_align_stops_to_stations), using each station's expected time (see
+    _expected_offsets_sec - prefers real schedule-derived timing when
+    available) and each stop's own detection confidence (see
+    _stop_confidence - speed-dip depth + platform score from
+    speed_estimator).
 
-    Greedy matching in route order: each stop is assigned to the unassigned
-    station whose expected time is closest to the stop's actual time, but
-    ONLY accepted as a match if within match_tolerance_sec.
+    Pass-through stations (stops_here=False on the station dict) are never
+    matchable - a station the train doesn't stop at has no dwell for a
+    speed dip to correspond to.
 
     use_gap_matching (optional, default False):
-        When True, matching after the first anchor uses the RELATIVE travel
-        time from the previous confirmed stop rather than the absolute
-        expected offset.  Specifically, for each candidate station j, the
-        score is:
-
-            |( stop_time − prev_stop_time ) − timetable_gap(prev_stn → j)|
-
-        where timetable_gap comes from arrival_sec/departure_sec when
-        available, falling back to the expected-offset difference otherwise.
-
-        This is robust to dwell cuts: a cut at station k shifts all later
-        absolute offsets but leaves the TRAVEL TIMES between stops unchanged,
-        so the gap-based score stays near zero even after a cut.
-
-        Disabled by default to preserve existing behaviour.
+        Runs the DP alignment twice: once to get an initial match, then
+        again after re-anchoring the expected offsets to that first match's
+        own residuals (see _reanchor_expected). Robust to dwell cuts, where
+        a systematic drift would otherwise push every later match's cost up
+        uniformly. Disabled by default to preserve existing behaviour.
 
     Returns (assignments, expected_offsets_sec, source_label).
     """
     expected, source = _expected_offsets_sec(station_dicts, video_duration_sec)
     n_stations = len(station_dicts)
-    timetable_gaps = _timetable_travel_gaps(station_dicts) if use_gap_matching else None
+    stop_times = [s['mid_sec'] for s in stops]
+    matchable = [
+        not isinstance(stn, dict) or stn.get('stops_here', True)
+        for stn in station_dicts
+    ]
 
-    assignments: dict[int, int] = {}   # stop_idx -> station_idx
-    last_assigned_station = -1
-    last_stop_time: Optional[float] = None
+    valid_expected = [e for e in expected if e is not None]
+    if len(valid_expected) >= 2:
+        avg_gap = (valid_expected[-1] - valid_expected[0]) / max(1, len(valid_expected) - 1)
+    else:
+        avg_gap = video_duration_sec / max(1, n_stations - 1)
+    station_skip_cost = max(match_tolerance_sec, avg_gap * SKIP_COST_GAP_FRACTION)
+    stop_skip_costs = [station_skip_cost * _stop_confidence(s) for s in stops]
 
-    for si, stop in enumerate(stops):
-        stop_time = stop['mid_sec']
+    assignments = _dp_align_stops_to_stations(
+        stop_times, expected, matchable, stop_skip_costs, station_skip_cost)
 
-        best_stn = None
-        best_diff = float('inf')
-
-        for stn_i in range(last_assigned_station + 1, n_stations):
-            if use_gap_matching and last_stop_time is not None and last_assigned_station >= 0:
-                # Gap-based score: compare detected travel time to scheduled
-                # travel time from the last confirmed stop to this candidate.
-                detected_gap = stop_time - last_stop_time
-                # Sum timetable gaps from last_assigned_station+1 … stn_i
-                # (covers skipped intermediate stations that have no detected stop)
-                sched_gap: Optional[float] = 0.0
-                for k in range(last_assigned_station + 1, stn_i + 1):
-                    g = timetable_gaps[k] if timetable_gaps[k] is not None \
-                        else (expected[k] - expected[k - 1] if expected[k] is not None
-                              and expected[k - 1] is not None else None)
-                    if g is None:
-                        sched_gap = None
-                        break
-                    sched_gap += g
-                if sched_gap is not None:
-                    diff = abs(detected_gap - sched_gap)
-                else:
-                    # Fall back to absolute matching when gap data is missing
-                    diff = abs(stop_time - expected[stn_i]) if expected[stn_i] is not None \
-                           else float('inf')
-            else:
-                # Absolute matching: used for the first stop, or when
-                # gap_matching is disabled, or before the first anchor.
-                diff = abs(stop_time - expected[stn_i]) if expected[stn_i] is not None \
-                       else float('inf')
-
-            if diff < best_diff:
-                best_diff = diff
-                best_stn  = stn_i
-
-        if best_stn is not None and best_diff <= match_tolerance_sec:
-            assignments[si] = best_stn
-            last_assigned_station = best_stn
-            last_stop_time = stop_time
-        else:
-            # Stop doesn't reliably match — likely a signal hold or an
-            # estimate too far off; skip rather than pin on a shaky match.
-            pass
+    if use_gap_matching and assignments:
+        corrected = _reanchor_expected(expected, assignments, stop_times)
+        assignments = _dp_align_stops_to_stations(
+            stop_times, corrected, matchable, stop_skip_costs, station_skip_cost)
 
     return assignments, expected, source
 
@@ -513,6 +600,74 @@ def _report(
         print(f'  WARNING: more matched stops than intermediate stations — check route.json')
 
 
+# ── Speed-based stop detection (cached) ───────────────────────────────────────
+
+STOP_CACHE_FILE = 'speed_stops.json'
+
+
+def _speed_based_station_stops(
+    frames: list[dict], project_dir: Optional[Path] = None,
+) -> Optional[list[dict]]:
+    """
+    Run (or recycle) the speed-based station-stop detector and return the
+    station-classified stops in detect_stations' internal format
+    (start_sec/end_sec/mid_sec/n_frames/min_speed/platform_score), or None if
+    the detector is unavailable (e.g. speed_estimator import fails).
+
+    This is the expensive detector — an optical-flow pass over every frame
+    plus a Places365 platform classification per stop. When project_dir is
+    given, the FULL dip list (every detected dip, with its platform score and
+    is_station flag) is cached to project_dir/STOP_CACHE_FILE the first time
+    and simply reloaded on later runs. The full list — not just the stations
+    — is cached so that re-tuning the platform threshold, or wanting the
+    signal/other stops too, never forces the optical-flow pass to run again.
+    """
+    import json as _json
+    cache = (Path(project_dir) / STOP_CACHE_FILE) if project_dir else None
+
+    speed_stops: Optional[list[dict]] = None
+    if cache and cache.exists():
+        try:
+            speed_stops = _json.loads(cache.read_text())['stops']
+            print(f'  Reusing cached speed-based stops from {cache.name} '
+                  f'({len(speed_stops)} dip(s)).')
+        except Exception as e:
+            print(f'  Could not read stop cache {cache.name} ({e}) — recomputing.')
+            speed_stops = None
+
+    if speed_stops is None:
+        try:
+            from speed_estimator import (_raw_flow_speed, _clean_and_normalise,
+                                         _detect_stops,
+                                         _classify_stops_with_platform)
+        except Exception as e:
+            print(f'  Speed-based detection unavailable ({e}).')
+            return None
+        sframes = [{'t': r['timestamp'], 'path': r['path'], 'idx': i}
+                   for i, r in enumerate(frames)]
+        _raw_flow_speed(sframes)
+        _clean_and_normalise(sframes)
+        speed_stops = _detect_stops(sframes)
+        _classify_stops_with_platform(sframes, speed_stops)
+        if cache:
+            try:
+                cache.write_text(_json.dumps({'stops': speed_stops}, indent=1))
+                print(f'  Cached speed-based detector output to {cache.name}.')
+            except Exception as e:
+                print(f'  Could not write stop cache {cache.name} ({e}).')
+
+    station_stops = [s for s in speed_stops if s.get('is_station')]
+    stops = [
+        {'start_sec': s['start_sec'], 'end_sec': s['end_sec'],
+         'mid_sec': s['center_sec'], 'n_frames': 1,
+         'min_speed': s.get('min_speed'), 'platform_score': s.get('platform_score')}
+        for s in station_stops
+    ]
+    print(f'  Speed-based detection: {len(speed_stops)} stop(s), '
+          f'{len(stops)} classified as stations.')
+    return stops
+
+
 # ── Public API ────────────────────────────────────────────────────────────────
 
 def detect_stations(
@@ -528,6 +683,7 @@ def detect_stations(
     match_tolerance_sec: float   = RELIABLE_MATCH_TOLERANCE_SEC,
     precomputed_stop_timestamps: Optional[list[float]] = None,
     use_gap_matching: bool = False,
+    project_dir: Optional[Path] = None,
 ) -> tuple[list[dict], list[dict]]:
     """
     Detect station timestamps.
@@ -542,9 +698,10 @@ def detect_stations(
     video_duration_sec   : total video duration in seconds.
     stationary_percentile: frames in the bottom N% of smoothed flow are
                            considered stationary (default 15).
-    match_tolerance_sec  : max seconds between a detected stop and a
-                           station's expected time for the match to be
-                           trusted as a reliable anchor (default 60s).
+    match_tolerance_sec  : floor for the DP alignment's skip cost — a match
+                           cheaper than this many seconds is always
+                           preferred over leaving either side unmatched
+                           (default 60s; see _match_stops_to_stations).
     precomputed_stop_timestamps : if provided (list of seconds), use these
                            directly as the detected stops instead of running
                            the internal optical-flow pipeline.  Pass the
@@ -554,6 +711,12 @@ def detect_stations(
                            travel-time gaps (arrival_sec/departure_sec from
                            timetable) rather than absolute expected offsets.
                            Robust to dwell cuts but disabled by default.
+    project_dir            : when given, the (expensive) speed-based stop
+                           detection is cached to project_dir/STOP_CACHE_FILE
+                           on first run and recycled on every subsequent call,
+                           so re-running with a changed route / matching
+                           parameters never re-does the optical-flow +
+                           Places365 pass. See _speed_based_station_stops.
 
     Returns
     -------
@@ -569,23 +732,30 @@ def detect_stations(
         print(f'  Inferred cut time: {inferred_cut/60:.0f} min '
               f'\u2014 widening match tolerance to {match_tolerance_sec:.0f}s.')
 
-    if precomputed_stop_timestamps is not None:
-        # Build minimal stop dicts from pre-computed midpoint timestamps
+    # ── Stop source ─────────────────────────────────────────────────────
+    # PRIMARY: speed-based dip detection + platform check (speed_estimator),
+    # cached to disk (see _speed_based_station_stops) so it runs once per
+    # project and is recycled thereafter. More robust than stationary-frame
+    # clustering, especially when station dwell is cut from the video.
+    # precomputed_stop_timestamps and the legacy clustering are fallbacks only.
+    stops = _speed_based_station_stops(frames, project_dir)
+
+    if stops is None and precomputed_stop_timestamps is not None:
         stops = [
             {'start_sec': t, 'end_sec': t, 'mid_sec': t, 'n_frames': 1}
             for t in sorted(precomputed_stop_timestamps)
         ]
-        print(f'  Using {len(stops)} pre-computed stop(s) '
-              f'(skipping internal optical-flow detection).')
-    else:
+        print(f'  Falling back to {len(stops)} pre-computed stop(s).')
+
+    if stops is None:
         if frames and 'flow' not in frames[0]:
             frames = _compute_flow(frames)
         if frames and 'is_stationary' not in frames[0]:
             frames = _apply_adaptive_threshold(frames, stationary_percentile, smooth_window)
-
         stops = _find_stop_events(
             frames, min_stop_frames, merge_gap_sec, ignore_start_sec, ignore_end_sec
         )
+        print(f'  Falling back to stationary-frame clustering: {len(stops)} stop(s).')
 
     print(f'\n  Route: {len(station_dicts)} stations  |  '
           f'video: {video_duration_sec/60:.1f} min')
@@ -662,7 +832,8 @@ def main() -> None:
                         help=f'Merge stops closer than N sec (default {MERGE_GAP_SEC})')
     parser.add_argument('--match-tolerance',        type=float, default=RELIABLE_MATCH_TOLERANCE_SEC,
                         metavar='SEC',
-                        help=f'Max time error for a match to count as a reliable anchor '
+                        help=f'Floor for the DP alignment skip cost — matches within this '
+                             f'many seconds are always preferred over a skip '
                              f'(default {RELIABLE_MATCH_TOLERANCE_SEC})')
     parser.add_argument('--ignore-start',           type=float, default=IGNORE_START_SEC,
                         metavar='SEC')
@@ -741,6 +912,7 @@ def main() -> None:
         ignore_start_sec=args.ignore_start,
         ignore_end_sec=args.ignore_end,
         match_tolerance_sec=args.match_tolerance,
+        project_dir=project_dir,
     )
 
     # ── Print timeline ────────────────────────────────────────────────────

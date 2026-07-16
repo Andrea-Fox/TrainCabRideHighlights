@@ -265,7 +265,7 @@ def _filter_and_rank_candidates(
 
 def resolve_stop_id(
     name: str, country_code: Optional[str] = None,
-    interactive: bool = True, max_candidates: int = 5,
+    interactive: bool = True, max_candidates: int = 15,
 ) -> Optional[dict]:
     """
     Geocode a station name and return its best-matching stop dict, or None.
@@ -1387,7 +1387,7 @@ def find_stations_via_transit_api(
     country_code: Optional[str] = None,
     departure_time_iso: Optional[str] = None,
     interactive: bool = True,
-    max_candidates: int = 5,
+    max_candidates: int = 15,
     continuous_video: bool = True,
     route_reliability_max_ratio: float = ROUTE_RELIABILITY_MAX_RATIO,
 ) -> list[dict]:
