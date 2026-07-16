@@ -656,15 +656,25 @@ def _speed_based_station_stops(
             except Exception as e:
                 print(f'  Could not write stop cache {cache.name} ({e}).')
 
-    station_stops = [s for s in speed_stops if s.get('is_station')]
+    # Pass ALL detected speed dips to the timetable matcher, NOT only those the
+    # Places365 platform check flagged as stations. On cab / driver's-view
+    # footage the platform sits off to the side and below the forward view, so
+    # 'train_station/platform' rarely scores above threshold even at a genuine
+    # station stop (empirically ~0 of a route's real stops get classified). The
+    # reliable signals are the speed dip itself (min_speed ≈ 0 = train stopped)
+    # and its alignment to the timetable's expected station times; the platform
+    # score is kept only as a soft confidence weight (see _stop_confidence).
+    # Dips that don't align to any station — signal holds on open track — are
+    # dropped by the DP alignment, not by a hard platform gate.
     stops = [
         {'start_sec': s['start_sec'], 'end_sec': s['end_sec'],
          'mid_sec': s['center_sec'], 'n_frames': 1,
          'min_speed': s.get('min_speed'), 'platform_score': s.get('platform_score')}
-        for s in station_stops
+        for s in speed_stops
     ]
-    print(f'  Speed-based detection: {len(speed_stops)} stop(s), '
-          f'{len(stops)} classified as stations.')
+    n_platform = sum(1 for s in speed_stops if s.get('is_station'))
+    print(f'  Speed-based detection: {len(stops)} dip(s) '
+          f'({n_platform} platform-confirmed) — all passed to timetable alignment.')
     return stops
 
 
